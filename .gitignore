@@ -1,0 +1,28 @@
+# 构建产物
+build/
+dist/
+__pycache__/
+*.pyc
+*.spec
+
+# 打包用的虚拟环境
+build-env/
+.venv/
+venv/
+
+# 运行时生成的配置
+panel-config.json
+
+# scrcpy 自带的脚本与示例图（本仓库用面板替代）
+open_a_terminal_here.bat
+scrcpy-noconsole.vbs
+disconnected.png
+scrcpy.png
+set-opacity.ps1
+控制面板.cmd
+透明*.cmd
+
+# 系统垃圾
+Thumbs.db
+.DS_Store
+desktop.ini
