@@ -9,6 +9,7 @@ scrcpy 控制面板
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import random
@@ -51,14 +52,26 @@ def _resolve_tool(name: str, extra_dirs: list[Path]) -> Path:
 
 
 SCRCPY_DIR = _app_dir()
-SCRCPY_EXE = SCRCPY_DIR / "scrcpy.exe"
-CONFIG_FILE = SCRCPY_DIR / "panel-config.json"
+# exe 可能直接放在仓库根目录，也可能在 dist\ 里；两种布局都找得到
+SCRCPY_EXE = _resolve_tool("scrcpy.exe", [SCRCPY_DIR, SCRCPY_DIR.parent])
 # adb 可能放在仓库根目录，也可能放在旁边的 platform-tools 目录
 ADB_EXE = _resolve_tool("adb.exe", [
     SCRCPY_DIR,
     SCRCPY_DIR.parent / "platform-tools",
     SCRCPY_DIR / "platform-tools",
 ])
+
+
+def _config_path() -> Path:
+    """配置文件沿用已有那份，避免 exe 放在 dist 子目录时把设置读丢。"""
+    for d in (SCRCPY_DIR, SCRCPY_DIR.parent):
+        candidate = d / "panel-config.json"
+        if candidate.exists():
+            return candidate
+    return SCRCPY_DIR / "panel-config.json"
+
+
+CONFIG_FILE = _config_path()
 
 # 打包成 GUI 程序后没有控制台，但子进程默认仍会分配一个，
 # 于是每次 adb 调用都会闪一个黑框。统一从这里加隐藏标记。
@@ -69,6 +82,83 @@ def run_hidden(args, **kwargs):
     """跑一个不弹窗的子进程，等价于 subprocess.run 加上隐藏标记。"""
     kwargs.setdefault("creationflags", _NO_WINDOW)
     return subprocess.run(args, **kwargs)
+
+
+# ============================================================ 单实例
+# 两个面板同时跑时，各自都有一个常驻滑动线程，界面上却看不出对方在滑。
+# 用一个命名互斥体把「同一目录只允许一个实例」钉死，再用一个命名事件
+# 让后来者把已有窗口叫到前台（而不是新开一个）。
+_INSTANCE_KEY = hashlib.sha1(str(SCRCPY_DIR).lower().encode("utf-8")).hexdigest()[:12]
+_MUTEX_NAME = f"Local\\scrcpy_panel_{_INSTANCE_KEY}"
+_SHOW_EVENT_NAME = f"Local\\scrcpy_panel_show_{_INSTANCE_KEY}"
+
+ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+SYNCHRONIZE = 0x00100000
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL,
+                                   wintypes.LPCWSTR]
+_kernel32.CreateEventW.restype = wintypes.HANDLE
+_kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.OpenEventW.restype = wintypes.HANDLE
+_kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+_kernel32.SetEvent.restype = wintypes.BOOL
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+
+# 句柄必须存成全局，否则被 GC 时互斥体/事件会被提前释放
+_handles = {"mutex": None, "event": None}
+_show_watch_quit = threading.Event()   # 置位即让 show-watcher 线程退出
+
+
+def become_primary_instance():
+    """返回 True 表示本进程是唯一实例；False 表示已有实例在跑且已被叫醒。"""
+    try:
+        _kernel32.SetLastError(0)
+        mutex = _kernel32.CreateMutexW(None, False, _MUTEX_NAME)
+        already = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+        if not mutex:
+            return True                     # 拿不到就放行，单实例只是保险
+        _handles["mutex"] = mutex
+        if not already:
+            _handles["event"] = _kernel32.CreateEventW(None, False, False, _SHOW_EVENT_NAME)
+            return True
+
+        # 已有实例：叫它把窗口弹出来，然后本进程立刻退出。
+        # 首实例可能还没建好事件，所以短暂重试。
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            ev = _kernel32.OpenEventW(EVENT_MODIFY_STATE, False, _SHOW_EVENT_NAME)
+            if ev:
+                _kernel32.SetEvent(ev)
+                _kernel32.CloseHandle(ev)
+                return False
+            time.sleep(0.1)
+        return False
+    except Exception:
+        return True
+
+
+def start_show_watcher(on_show):
+    """首实例里起一个守护线程，等后来者的 SetEvent，然后回调 on_show。"""
+    event = _handles.get("event")
+    if not event:
+        return
+
+    def loop():
+        while not _show_watch_quit.is_set():
+            if _kernel32.WaitForSingleObject(event, 500) == 0:   # WAIT_OBJECT_0
+                try:
+                    on_show()
+                except Exception:
+                    pass
+
+    threading.Thread(target=loop, daemon=True).start()
 
 DEFAULT_CONFIG = {
     "max_size": 1024,
@@ -642,6 +732,7 @@ class Panel:
             limit.append(f"{minutes_text} 分钟")
         self._log(f"  上限：{'或'.join(limit) if limit else '不限（手动停）'}")
         self.lbl_swipe.config(text="运行中...", foreground="darkgreen")
+        self._sync_tray_swipe()
 
     def _swipe_loop(self):
         """常驻滑动线程：始终存活，靠 _swipe_active 决定干不干活。
@@ -709,6 +800,7 @@ class Panel:
         self.root.after(0, lambda: self.lbl_swipe.config(
             text=f"运行中... 已滑 {n} 次", foreground="darkgreen"))
         self.root.after(0, lambda: self._log(f"  第 {n} 次滑动完成"))
+        self.root.after(0, self._sync_tray_swipe)
 
         if job["max_count"] is not None and n >= job["max_count"]:
             self._swipe_active = False
@@ -741,6 +833,7 @@ class Panel:
         self._set_swipe_inputs_enabled(True)
         self.lbl_swipe.config(text=f"已停止（{done} 次 / {elapsed} 秒）", foreground="gray")
         self._log(f"滑动结束：{done} 次，用时 {elapsed} 秒，原因：{reason}")
+        self._sync_tray_swipe()
 
     def _swipe_stop(self):
         self._swipe_cancel.set()
@@ -1075,8 +1168,21 @@ class Panel:
         self.lbl_run.config(text="scrcpy: 已停止", foreground="gray")
         self._log("已停止")
 
-    def _make_tray_icon(self):
-        """生成托盘图标（用 PIL 画一个，不依赖外部文件）"""
+    def _show_window(self):
+        """从托盘恢复窗口"""
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(200, lambda: self.root.attributes("-topmost", False))
+        except Exception:
+            pass
+
+    def _make_tray_icon(self, swiping: bool = False):
+        """生成托盘图标（用 PIL 画一个，不依赖外部文件）
+
+        swiping 时在右下角加一个橙红圆点，缩到托盘后也能一眼看出还在滑。
+        """
         size = 64
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
@@ -1093,41 +1199,83 @@ class Panel:
         bx = mx + (mw - bw) / 2
         by = my + mh - inner * 2 - 2
         d.rounded_rectangle([bx, by, bx + bw, by + 2], radius=1, fill=(147, 197, 253))
+        if swiping:
+            # 白描边 + 橙红实心，深色任务栏上也能看清
+            cr = 9
+            cx, cy = size - cr - 3, size - cr - 3
+            d.ellipse([cx - cr - 2, cy - cr - 2, cx + cr + 2, cy + cr + 2],
+                      fill=(255, 255, 255))
+            d.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=(249, 115, 22))
         return img
 
-    def _show_window(self):
-        """从托盘恢复窗口"""
+    def _tray_swipe_count(self) -> int:
+        job = self._swipe_job
+        return int(job.get("done", 0)) if job else 0
+
+    def _sync_tray_swipe(self):
+        """把滑动状态同步到托盘图标、悬停文字和菜单项。
+
+        只在 GUI 线程调用；工作线程请用 root.after(0, ...) 切回来。
+        """
+        if not self.tray:
+            return
+        swiping = self._swipe_active
+        n = self._tray_swipe_count()
         try:
-            self.root.deiconify()
-            self.root.lift()
-            self.root.attributes("-topmost", True)
-            self.root.after(200, lambda: self.root.attributes("-topmost", False))
+            self.tray.icon = self._make_tray_icon(swiping)
         except Exception:
             pass
+        try:
+            self.tray.title = (f"scrcpy 控制面板 — 滑动中（{n} 次）" if swiping
+                               else "scrcpy 控制面板")
+        except Exception:
+            pass
+        try:
+            self.tray.update_menu()
+        except Exception:
+            pass
+
+    def _build_tray_menu(self):
+        """托盘菜单。滑动项的文字/可用性用可调用对象动态取值。"""
+        def swipe_text(_item):
+            if not self._swipe_active:
+                return "循环滑动：未运行"
+            return f"循环滑动：运行中（已滑 {self._tray_swipe_count()} 次）— 点击停止"
+
+        def swipe_enabled(_item):
+            return self._swipe_active
+
+        def on_swipe_stop(icon, item):
+            self.root.after(0, self._swipe_stop)
+
+        def on_show(icon, item):
+            self.root.after(0, self._show_window)
+
+        def on_toggle(icon, item):
+            self.root.after(0, self._toggle_scrcpy)
+
+        def on_quit(icon, item):
+            self.root.after(0, self._quit)
+
+        return pystray.Menu(
+            pystray.MenuItem("显示面板", on_show, default=True),
+            pystray.MenuItem("启动/停止 scrcpy", on_toggle),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(swipe_text, on_swipe_stop, enabled=swipe_enabled),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出", on_quit),
+        )
 
     def _start_tray(self):
         if not HAS_TRAY or self.tray:
             return
         try:
-            def on_show(icon, item):
-                self.root.after(0, self._show_window)
-
-            def on_toggle(icon, item):
-                self.root.after(0, self._toggle_scrcpy)
-
-            def on_quit(icon, item):
-                self.root.after(0, self._quit)
-
-            menu = pystray.Menu(
-                pystray.MenuItem("显示面板", on_show, default=True),
-                pystray.MenuItem("启动/停止 scrcpy", on_toggle),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("退出", on_quit),
-            )
-            self.tray = pystray.Icon("scrcpy_panel", self._make_tray_icon(),
-                                     "scrcpy 控制面板", menu)
+            self.tray = pystray.Icon("scrcpy_panel",
+                                     self._make_tray_icon(self._swipe_active),
+                                     "scrcpy 控制面板", self._build_tray_menu())
             self.tray_thread = threading.Thread(target=self.tray.run, daemon=True)
             self.tray_thread.start()
+            self._sync_tray_swipe()
             self._log("已缩到系统托盘")
         except Exception as e:
             self._log(f"托盘启动失败: {e}")
@@ -1140,6 +1288,15 @@ class Panel:
             return
         self._start_tray()
         self.root.withdraw()
+        # 滑动还在后台跑时明确提醒一次，防止「看不见就以为停了」
+        if self._swipe_active and self.tray:
+            try:
+                self.tray.notify(
+                    f"循环滑动仍在后台进行（已滑 {self._tray_swipe_count()} 次）。"
+                    "点托盘图标可停止。",
+                    "scrcpy 控制面板")
+            except Exception:
+                pass
 
     def _toggle_scrcpy(self):
         """托盘菜单：启停"""
@@ -1155,6 +1312,8 @@ class Panel:
         self._swipe_quit.set()
         self._swipe_cancel.set()
         self._swipe_wake.set()
+        # 让 show-watcher 线程退出，避免它对已销毁的窗口调用 root.after
+        _show_watch_quit.set()
         if self.tray:
             try:
                 self.tray.stop()
@@ -1176,6 +1335,11 @@ class Panel:
 
 
 def main():
+    # 单实例最先判定：已有实例在跑就把它的窗口叫到前台，本进程不建窗口、
+    # 不起线程、不碰 adb。放在路径检查之前，连报错对话框也不会开出第二个。
+    if not become_primary_instance():
+        return
+
     if not SCRCPY_EXE.exists():
         messagebox.showerror("错误", f"找不到 scrcpy:\n{SCRCPY_EXE}")
         return
@@ -1184,7 +1348,8 @@ def main():
         return
 
     root = tk.Tk()
-    Panel(root)
+    panel = Panel(root)
+    start_show_watcher(lambda: root.after(0, panel._show_window))
     root.mainloop()
 
 
