@@ -129,8 +129,20 @@ def direction_preset_path(direction: str, percent: int) -> list:
 
 
 def resample_path(points, count: int) -> list:
-    """把路径按弧长重采样成 count 个点，保持形状。"""
-    pts = clamp_norm_path(points)
+    """把路径按弧长重采样成 count 个点，保持形状。
+
+    注意：这里**不做 0~1 归一化**——调用方可能传的是像素坐标。
+    早先版本误用了 clamp_norm_path，把 (675,1637) 之类的像素点全压成
+    (1.0,1.0)，整条路径塌缩成一个点，手势退化点一下，看起来就是「滑不动」。
+    """
+    pts = [(float(p[0]), float(p[1])) for p in (points or ())
+           if p is not None and len(p) >= 2]
+    # 去掉完全重复的点，避免除以零
+    dedup = []
+    for p in pts:
+        if not dedup or abs(dedup[-1][0] - p[0]) > 1e-9 or abs(dedup[-1][1] - p[1]) > 1e-9:
+            dedup.append(p)
+    pts = dedup
     if len(pts) < 2 or count < 2:
         return pts
     seglen = []
@@ -178,6 +190,30 @@ def jitter_path(points, pos_jitter: int, width: int, height: int) -> list:
         out.append((min(width - 2, max(2, x + dx + jx)),
                     min(height - 2, max(2, y + dy + jy))))
     return out
+
+
+def path_span(points, width: int, height: int):
+    """返回 (直线距离, 主轴方向行程, 归一化行程比例)。
+
+    手机判断「这是一次滑动还是一次点击」看的是手指在屏幕上移动了多远，
+    所以这里按**主轴方向**（竖向取 y、横向取 x）的净位移算比例，
+    再和屏幕对应边长比。它比直线距离保守，更接近实际触发翻页的量。
+    """
+    pts = path_to_pixels(points, width, height)
+    if len(pts) < 2:
+        return 0.0, 0.0, 0.0
+    dx = abs(pts[-1][0] - pts[0][0])
+    dy = abs(pts[-1][1] - pts[0][1])
+    dist = (dx * dx + dy * dy) ** 0.5
+    if dy >= dx:
+        span, base = dy, max(1, height)
+    else:
+        span, base = dx, max(1, width)
+    return dist, float(span), span / base
+
+
+# 低于这个行程比例就认为「可能滑不动」，触发前提醒
+MIN_SPAN_RATIO = 0.15
 
 
 # ============================================================ 单实例
@@ -758,6 +794,7 @@ class Panel:
         ttk.Button(ops, text="删除最后一笔", command=self._trace_undo).pack(side="left")
         ttk.Button(ops, text="清空轨迹", command=self._trace_clear).pack(side="left", padx=4)
         ttk.Button(ops, text="套用方向预设", command=self._trace_use_preset).pack(side="left")
+        ttk.Button(ops, text="放大行程", command=self._trace_scale_up).pack(side="left", padx=4)
         ttk.Label(ops, text="", foreground="gray").pack(side="left", padx=6)
 
     # ---------------------------------------------------------- 轨迹画板
@@ -879,6 +916,41 @@ class Panel:
         else:
             self.cfg["swipe_path"] = pts[:-1]
         save_config(self.cfg)
+        self._redraw_trace()
+
+    def _scale_path(self, points, width, height, target_ratio=0.40):
+        """把路径以起点为中心按比例放大，让主轴行程达到 target_ratio。
+
+        保持形状和方向，只缩放长度；结果夹回 0~1 归一化空间。
+        在归一化空间里算，所以与分辨率无关。
+        """
+        pts = clamp_norm_path(points)
+        if len(pts) < 2:
+            return pts
+        dx = abs(pts[-1][0] - pts[0][0])
+        dy = abs(pts[-1][1] - pts[0][1])
+        span_norm = dy if dy >= dx else dx
+        if span_norm <= 1e-9:
+            return pts
+        k = target_ratio / span_norm
+        x0, y0 = pts[0]
+        out = [(x0 + (px - x0) * k, y0 + (py - y0) * k) for px, py in pts]
+        return clamp_norm_path(out)
+
+    def _trace_scale_up(self):
+        """把当前轨迹放大到标准行程（按手机真实分辨率算）。"""
+        pts = clamp_norm_path(self.cfg.get("swipe_path") or [])
+        if len(pts) < 2:
+            messagebox.showinfo("提示", "还没有自定义轨迹，先用方向预设即可")
+            return
+        width, height = self._phone_size()
+        _, _, ratio = path_span(pts, width, height)
+        self.cfg["swipe_path"] = self._scale_path(pts, width, height)
+        save_config(self.cfg)
+        _, _, new_ratio = path_span(self.cfg["swipe_path"], width, height)
+        self.lbl_trace_info.config(
+            text=f"已放大：行程从 {ratio:.0%} 到 {new_ratio:.0%} 屏高",
+            foreground="darkgreen")
         self._redraw_trace()
 
     def _trace_clear(self):
@@ -1227,6 +1299,28 @@ class Panel:
         frm, to, travel = self._swipe_geometry(width, height)
         direction = self.var_swipe_dir.get()
         path_norm, path_source = self._resolve_swipe_path(width, height)
+
+        # 行程太短的路径，手机多半判定成点击而不是滑动，先提醒一次
+        if path_source == "画板":
+            _, span_px, ratio = path_span(path_norm, width, height)
+            if ratio < MIN_SPAN_RATIO:
+                answer = messagebox.askyesnocancel(
+                    "轨迹太短",
+                    f"这条轨迹的行程只有 {span_px:.0f}px（约 {ratio:.0%} 屏幕），"
+                    f"手机可能判定成点击而不是滑动，滑不动。\n\n"
+                    f"「是」＝自动放大到 40% 再滑\n"
+                    f"「否」＝按原样滑\n"
+                    f"「取消」＝先不滑，回去调整")
+                if answer is None:
+                    return
+                if answer:
+                    path_norm = self._scale_path(path_norm, width, height)
+                    self.cfg["swipe_path"] = path_norm
+                    save_config(self.cfg)
+                    self._redraw_trace()
+                    self._log(f"  轨迹过短，已自动放大到 40% 屏高")
+                    self.lbl_trace_info.config(
+                        text="行程太短，已自动放大", foreground="darkgreen")
 
         self.cfg.update({
             "swipe_direction": direction,
