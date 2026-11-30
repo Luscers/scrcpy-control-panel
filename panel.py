@@ -84,6 +84,102 @@ def run_hidden(args, **kwargs):
     return subprocess.run(args, **kwargs)
 
 
+# ============================================================ 轨迹
+# 轨迹一律用归一化坐标存（0.0~1.0，相对屏幕宽高），换机或换分辨率都不会错位。
+# 画布、叠加层、真机命令都从这一份数据换算，保证三处画的是同一条线。
+
+def clamp_norm_path(points) -> list:
+    """把归一化路径收进 0~1，并去掉重复过密的点。"""
+    out = []
+    for p in points or ():
+        try:
+            x = min(1.0, max(0.0, float(p[0])))
+            y = min(1.0, max(0.0, float(p[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if out and abs(out[-1][0] - x) < 1e-4 and abs(out[-1][1] - y) < 1e-4:
+            continue
+        out.append((x, y))
+    return out
+
+
+def path_to_pixels(points, width: int, height: int) -> list:
+    """归一化路径 → 手机像素坐标，并夹在屏幕安全范围内。"""
+    pix = []
+    for x, y in clamp_norm_path(points):
+        pix.append((min(width - 2, max(2, int(round(x * width)))),
+                    min(height - 2, max(2, int(round(y * height))))))
+    return pix
+
+
+def direction_preset_path(direction: str, percent: int) -> list:
+    """「方向 + 百分比」预设 → 一条 2 点直线路径（归一化）。"""
+    pct = min(90, max(5, int(percent))) / 100.0
+    half = pct / 2.0
+    cx, cy = 0.5, 0.5
+    if direction == "up":
+        frm, to = (cx, cy + half), (cx, cy - half)
+    elif direction == "down":
+        frm, to = (cx, cy - half), (cx, cy + half)
+    elif direction == "left":
+        frm, to = (cx + half, cy), (cx - half, cy)
+    else:
+        frm, to = (cx - half, cy), (cx + half, cy)
+    return clamp_norm_path([frm, to])
+
+
+def resample_path(points, count: int) -> list:
+    """把路径按弧长重采样成 count 个点，保持形状。"""
+    pts = clamp_norm_path(points)
+    if len(pts) < 2 or count < 2:
+        return pts
+    seglen = []
+    total = 0.0
+    for i in range(1, len(pts)):
+        d = ((pts[i][0] - pts[i - 1][0]) ** 2 + (pts[i][1] - pts[i - 1][1]) ** 2) ** 0.5
+        seglen.append(d)
+        total += d
+    if total <= 1e-9:
+        return [pts[0], pts[-1]]
+
+    out = [pts[0]]
+    step = total / (count - 1)
+    acc = 0.0
+    target = step
+    i = 0
+    while len(out) < count - 1 and i < len(seglen):
+        seg = seglen[i]
+        while seg > 1e-12 and acc + seg >= target and len(out) < count - 1:
+            t = (target - acc) / seg
+            out.append((pts[i][0] + (pts[i + 1][0] - pts[i][0]) * t,
+                        pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t))
+            target += step
+        acc += seg
+        i += 1
+    out.append(pts[-1])
+    return out
+
+
+def jitter_path(points, pos_jitter: int, width: int, height: int) -> list:
+    """整条路径整体平移，再对中间点加小幅抖动，避免每轮轨迹一模一样。"""
+    pts = path_to_pixels(points, width, height)
+    if len(pts) < 2:
+        return pts
+    pj = max(0, int(pos_jitter))
+    if pj <= 0:
+        return pts
+    dx = random.randint(-pj, pj)
+    dy = random.randint(-pj, pj)
+    mid = pj // 2
+    out = []
+    for idx, (x, y) in enumerate(pts):
+        jx = random.randint(-mid, mid) if mid > 0 and 0 < idx < len(pts) - 1 else 0
+        jy = random.randint(-mid, mid) if mid > 0 and 0 < idx < len(pts) - 1 else 0
+        out.append((min(width - 2, max(2, x + dx + jx)),
+                    min(height - 2, max(2, y + dy + jy))))
+    return out
+
+
 # ============================================================ 单实例
 # 两个面板同时跑时，各自都有一个常驻滑动线程，界面上却看不出对方在滑。
 # 用一个命名互斥体把「同一目录只允许一个实例」钉死，再用一个命名事件
@@ -186,6 +282,12 @@ DEFAULT_CONFIG = {
     "swipe_gesture_jitter_ms": 0,
     "swipe_count": "",
     "swipe_minutes": "",
+    # 自定义轨迹：归一化坐标 [[x,y], ...]，空列表表示用「方向 + 百分比」预设
+    "swipe_path": [],
+    # 投屏窗口上的轨迹叠加层
+    "overlay_enabled": False,
+    # 叠加层里保留几次历史轨迹
+    "overlay_track_count": 3,
 }
 
 
@@ -206,6 +308,14 @@ def save_config(c: dict) -> None:
 
 
 # ============================================================ Win32 透明度
+# 叠加层用的透明色与窗口样式（点击穿透，不抢焦点）
+TRANSPARENT_KEY = "#ff00ff"
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x20
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_LAYERED = 0x80000
+
+
 class WinOpacity:
     GWL_EXSTYLE = -20
     WS_EX_LAYERED = 0x80000
@@ -252,6 +362,49 @@ class WinOpacity:
 
 
 # ============================================================ GUI
+class ScrollFrame(ttk.Frame):
+    """一个可垂直滚动的容器。
+
+    参数控件加起来比窗口高，塞进标签页后必须能滚，否则底部会被截掉。
+    内部 canvas + 一个竖滚动条，滚轮只在指针进入本区域时生效，
+    避免抢其它控件的滚轮事件。
+    """
+
+    def __init__(self, master, **kwargs):
+        super().__init__(master, **kwargs)
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+
+        self.vbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.inner = ttk.Frame(self.canvas)
+        self._window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+
+        self.inner.bind("<Configure>", self._on_inner_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        # 鼠标进出本区域时才接管滚轮
+        self.canvas.bind("<Enter>", lambda _e: self._bind_wheel())
+        self.canvas.bind("<Leave>", lambda _e: self._unbind_wheel())
+
+    def _on_inner_configure(self, _event=None):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event):
+        # 让内部框架始终跟画布同宽，控件才能 fill="x" 正常铺满
+        self.canvas.itemconfigure(self._window, width=event.width)
+
+    def _bind_wheel(self):
+        self.canvas.bind_all("<MouseWheel>", self._on_wheel)
+
+    def _unbind_wheel(self):
+        self.canvas.unbind_all("<MouseWheel>")
+
+    def _on_wheel(self, event):
+        self.canvas.yview_scroll(-1 * int(event.delta / 120), "units")
+
+
 class Panel:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -271,6 +424,16 @@ class Panel:
         self._swipe_active = False              # 当前是否有任务在跑
         self._swipe_job = None                  # 当前任务的参数快照
 
+        # 轨迹画板与投屏叠加层
+        self._traces = []                       # 最近几轮真实滑过的归一化轨迹
+        self._draw_points = None                # 正在画的一条
+        self._screen_size = None                # 手机分辨率缓存
+        self.overlay = None                     # 叠加层 Toplevel
+        self.overlay_canvas = None
+        self._overlay_rect = None
+        self._overlay_dirty = True
+        self._overlay_gen = 0                   # 轮询代次，防止重复循环
+
         root.title("scrcpy 控制面板")
         root.geometry("470x960")
         root.resizable(False, False)
@@ -284,6 +447,13 @@ class Panel:
         self._build()
         self._check_device()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # 轨迹页必须在 _build 建好 notebook 之后再搭，它依赖 self.trace_page
+        self._build_trace_page()
+        self.root.after(60, self._redraw_trace)
+        # 上次退出时开着叠加层的话，启动就恢复
+        if self.cfg.get("overlay_enabled"):
+            self.root.after(400, self._ensure_overlay)
 
         # 常驻滑动线程：整个面板生命周期内只有一个，启停只是翻标记
         self._swipe_thread = threading.Thread(target=self._swipe_loop, daemon=True)
@@ -313,8 +483,18 @@ class Panel:
         self.lbl_run = ttk.Label(top, text="scrcpy: 未运行", foreground="gray")
         self.lbl_run.pack(anchor="w", padx=10, pady=(0, 6))
 
+        # 主体分两页：参数放得下就不用滚，轨迹页占满整页高度
+        self.nb = ttk.Notebook(self.root)
+        self.nb.pack(fill="both", expand=True, padx=12, pady=(4, 0))
+
+        self.param_page = ScrollFrame(self.nb)
+        self.trace_page = ttk.Frame(self.nb)
+        self.nb.add(self.param_page, text="参数")
+        self.nb.add(self.trace_page, text="轨迹")
+        body = self.param_page.inner
+
         # 显示参数
-        disp = ttk.LabelFrame(self.root, text="显示")
+        disp = ttk.LabelFrame(body, text="显示")
         disp.pack(fill="x", **pad)
 
         row = ttk.Frame(disp)
@@ -345,7 +525,7 @@ class Panel:
         self.lbl_br.pack(side="left")
 
         # 透明度
-        opa = ttk.LabelFrame(self.root, text="窗口透明度（立即生效）")
+        opa = ttk.LabelFrame(body, text="窗口透明度（立即生效）")
         opa.pack(fill="x", **pad)
 
         row = ttk.Frame(opa)
@@ -363,7 +543,7 @@ class Panel:
                        command=lambda p=pct: self._set_opacity(p)).pack(side="left", padx=2)
 
         # 选项
-        opt = ttk.LabelFrame(self.root, text="选项")
+        opt = ttk.LabelFrame(body, text="选项")
         opt.pack(fill="x", **pad)
 
         self.var_top = tk.BooleanVar(value=self.cfg["always_on_top"])
@@ -402,7 +582,7 @@ class Panel:
             cb_tray.config(state="disabled")
 
         # 位置
-        pos = ttk.LabelFrame(self.root, text="窗口位置（留空=自动）")
+        pos = ttk.LabelFrame(body, text="窗口位置（留空=自动）")
         pos.pack(fill="x", **pad)
 
         row = ttk.Frame(pos)
@@ -415,20 +595,20 @@ class Panel:
         ttk.Entry(row, textvariable=self.var_y, width=6).pack(side="left", padx=2)
 
         # 标题
-        ttl = ttk.LabelFrame(self.root, text="窗口标题")
+        ttl = ttk.LabelFrame(body, text="窗口标题")
         ttl.pack(fill="x", **pad)
         self.var_title = tk.StringVar(value=self.cfg["window_title"])
         ttk.Entry(ttl, textvariable=self.var_title).pack(fill="x", padx=10, pady=6)
 
         # 自动重启开关
-        rest = ttk.Frame(self.root)
+        rest = ttk.Frame(body)
         rest.pack(fill="x", padx=12, pady=(0, 4))
         self.var_autorestart = tk.BooleanVar(value=self.cfg.get("auto_restart", True))
         ttk.Checkbutton(rest, text="改动选项后自动重启 scrcpy（约 2 秒）",
                         variable=self.var_autorestart).pack(anchor="w")
 
         # ---- 循环滑动 ----
-        swipe = ttk.LabelFrame(self.root, text="循环滑动（后台运行，用 adb 执行）")
+        swipe = ttk.LabelFrame(body, text="循环滑动（后台运行，用 adb 执行）")
         swipe.pack(fill="x", **pad)
 
         row = ttk.Frame(swipe)
@@ -527,9 +707,371 @@ class Panel:
 
         # 日志
         logf = ttk.LabelFrame(self.root, text="日志")
-        logf.pack(fill="both", expand=True, **pad)
-        self.txt_log = tk.Text(logf, height=8, font=("Consolas", 8), wrap="word")
+        logf.pack(fill="both", expand=False, **pad)
+        self.txt_log = tk.Text(logf, height=7, font=("Consolas", 8), wrap="word")
         self.txt_log.pack(fill="both", expand=True, padx=6, pady=6)
+
+    def _build_trace_page(self):
+        """轨迹页：一块能画能拖的画板，加几个操作按钮。"""
+        bar = ttk.Frame(self.trace_page)
+        bar.pack(fill="x", padx=10, pady=(8, 4))
+
+        self.lbl_trace_info = ttk.Label(bar, text="在下面拖动即可画一条滑动轨迹",
+                                        foreground="gray")
+        self.lbl_trace_info.pack(side="left")
+
+        self.var_overlay = tk.BooleanVar(value=bool(self.cfg.get("overlay_enabled", False)))
+        cb = ttk.Checkbutton(bar, text="叠加到投屏窗口", variable=self.var_overlay,
+                             command=self._on_overlay_toggle)
+        cb.pack(side="right")
+        self.cb_overlay = cb
+
+        canvas_box = ttk.Frame(self.trace_page)
+        canvas_box.pack(fill="both", expand=True, padx=10, pady=6)
+        self.trace_canvas = tk.Canvas(canvas_box, bg="#111827", highlightthickness=1,
+                                      highlightbackground="#374151")
+        self.trace_canvas.pack(fill="both", expand=True)
+        self.trace_canvas.bind("<Configure>", self._on_trace_canvas_resize)
+        self.trace_canvas.bind("<ButtonPress-1>", self._on_trace_press)
+        self.trace_canvas.bind("<B1-Motion>", self._on_trace_drag)
+        self.trace_canvas.bind("<ButtonRelease-1>", self._on_trace_release)
+
+        ops = ttk.Frame(self.trace_page)
+        ops.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(ops, text="删除最后一笔", command=self._trace_undo).pack(side="left")
+        ttk.Button(ops, text="清空轨迹", command=self._trace_clear).pack(side="left", padx=4)
+        ttk.Button(ops, text="套用方向预设", command=self._trace_use_preset).pack(side="left")
+        ttk.Label(ops, text="", foreground="gray").pack(side="left", padx=6)
+
+    # ---------------------------------------------------------- 轨迹画板
+    def _phone_size(self):
+        """缓存一份手机真实分辨率，画板按这个比例画外框。"""
+        if getattr(self, "_screen_size", None):
+            return self._screen_size
+        serial = self._selected_serial()
+        try:
+            r = run_hidden([str(ADB_EXE), *(('-s', serial) if serial else ()),
+                            'shell', 'wm', 'size'],
+                           capture_output=True, text=True, timeout=15,
+                           encoding='utf-8', errors='replace')
+            mm = re.search(r'(\d+)\s*x\s*(\d+)', r.stdout or '')
+            self._screen_size = (int(mm.group(1)), int(mm.group(2))) if mm else (1080, 2400)
+        except Exception:
+            self._screen_size = (1080, 2400)
+        return self._screen_size
+
+    def _trace_pad_box(self):
+        """画布里给手机外框留出的区域（等比居中）。"""
+        cw = max(1, self.trace_canvas.winfo_width())
+        ch = max(1, self.trace_canvas.winfo_height())
+        sw, sh = self._phone_size()
+        m = 12
+        avail_w, avail_h = max(1, cw - m * 2), max(1, ch - m * 2)
+        scale = min(avail_w / sw, avail_h / sh)
+        w, h = int(sw * scale), int(sh * scale)
+        x = (cw - w) // 2
+        y = (ch - h) // 2
+        return x, y, w, h
+
+    def _canvas_to_norm(self, cx, cy):
+        x, y, w, h = self._trace_pad_box()
+        nx = (cx - x) / max(1, w)
+        ny = (cy - y) / max(1, h)
+        return min(1.0, max(0.0, nx)), min(1.0, max(0.0, ny))
+
+    def _norm_to_canvas(self, nx, ny):
+        x, y, w, h = self._trace_pad_box()
+        return x + nx * w, y + ny * h
+
+    def _on_trace_canvas_resize(self, _event=None):
+        self._redraw_trace()
+
+    def _draw_path(self, canvas, pts_norm, color, width, dot_colors=None):
+        if len(pts_norm) < 2:
+            return
+        flat = []
+        for nx, ny in pts_norm:
+            cx, cy = self._norm_to_canvas(nx, ny)
+            flat.extend([cx, cy])
+        canvas.create_line(*flat, fill=color, width=width,
+                           smooth=True, splinesteps=24,
+                           capstyle="round", joinstyle="round")
+        r = max(4, width + 2)
+        if dot_colors:
+            for (nx, ny), col in zip((pts_norm[0], pts_norm[-1]), dot_colors):
+                cx, cy = self._norm_to_canvas(nx, ny)
+                canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=col, outline="")
+
+    def _redraw_trace(self):
+        c = getattr(self, "trace_canvas", None)
+        if c is None:
+            return
+        c.delete("all")
+        x, y, w, h = self._trace_pad_box()
+        # 手机外框
+        c.create_rectangle(x, y, x + w, y + h, outline="#4b5563", width=2, fill="#1f2937")
+
+        # 历史实际轨迹（淡）
+        for i, trace in enumerate(getattr(self, "_traces", [])[-6:]):
+            alpha_col = "#6b7280" if i % 2 == 0 else "#7c5a3a"
+            self._draw_path(c, trace, alpha_col, 2)
+
+        # 当前模板路径（醒目）
+        path = clamp_norm_path(self.cfg.get("swipe_path") or [])
+        if len(path) >= 2:
+            self._draw_path(c, path, "#f97316", 4, ("#22c55e", "#ef4444"))
+        else:
+            preset = direction_preset_path(self.var_swipe_dir.get(),
+                                           int(self.var_swipe_pct.get()))
+            self._draw_path(c, preset, "#f59e0b", 3, ("#22c55e", "#ef4444"))
+
+        self._sync_overlay()
+
+    def _on_trace_press(self, event):
+        self._draw_points = [self._canvas_to_norm(event.x, event.y)]
+        self._redraw_trace()
+        c = self.trace_canvas
+        cx, cy = self._norm_to_canvas(*self._draw_points[0])
+        c.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, fill="#22c55e", outline="")
+
+    def _on_trace_drag(self, event):
+        if not getattr(self, "_draw_points", None):
+            return
+        pt = self._canvas_to_norm(event.x, event.y)
+        if pt != self._draw_points[-1]:
+            self._draw_points.append(pt)
+            self._redraw_trace()
+            self._draw_path(self.trace_canvas, self._draw_points, "#38bdf8", 3)
+
+    def _on_trace_release(self, _event):
+        pts = getattr(self, "_draw_points", None)
+        self._draw_points = None
+        if not pts or len(pts) < 2:
+            return
+        self.cfg["swipe_path"] = clamp_norm_path(pts)
+        save_config(self.cfg)
+        self.lbl_trace_info.config(
+            text=f"自定义轨迹已设定：{len(self.cfg['swipe_path'])} 个点（点「开始滑动」即按它滑）",
+            foreground="darkgreen")
+        self._redraw_trace()
+
+    def _trace_undo(self):
+        pts = clamp_norm_path(self.cfg.get("swipe_path") or [])
+        if len(pts) <= 2:
+            self.cfg["swipe_path"] = []
+        else:
+            self.cfg["swipe_path"] = pts[:-1]
+        save_config(self.cfg)
+        self._redraw_trace()
+
+    def _trace_clear(self):
+        self.cfg["swipe_path"] = []
+        self._traces = []
+        save_config(self.cfg)
+        self.lbl_trace_info.config(text="已清空，回到方向预设", foreground="gray")
+        self._redraw_trace()
+
+    def _trace_use_preset(self):
+        self.cfg["swipe_path"] = []
+        save_config(self.cfg)
+        self.lbl_trace_info.config(text="已套用方向预设", foreground="gray")
+        self._redraw_trace()
+
+    def _record_trace(self, pts_norm):
+        """把这一轮真实滑过的轨迹记下来并重画。"""
+        self._traces = getattr(self, "_traces", [])
+        self._traces.append(pts_norm)
+        if len(self._traces) > 20:
+            self._traces = self._traces[-20:]
+        self._redraw_trace()
+
+    # ---------------------------------------------------------- 覆盖层
+    def _on_overlay_toggle(self):
+        self.cfg["overlay_enabled"] = bool(self.var_overlay.get())
+        save_config(self.cfg)
+        if self.cfg["overlay_enabled"]:
+            self._ensure_overlay()
+            self._sync_overlay()
+        else:
+            self._destroy_overlay()
+
+    def _ensure_overlay(self):
+        """建一个点击穿透的透明窗，盖在 scrcpy 投屏窗口上。"""
+        if self.overlay is not None:
+            return
+        try:
+            top = tk.Toplevel(self.root)
+            top.overrideredirect(True)
+            top.attributes("-topmost", True)
+            top.attributes("-transparentcolor", TRANSPARENT_KEY)
+            cv = tk.Canvas(top, bg=TRANSPARENT_KEY, highlightthickness=0)
+            cv.pack(fill="both", expand=True)
+            top.update_idletasks()
+
+            # 打上「鼠标穿透 + 不抢焦点」的样式，否则会挡住投屏的操作
+            hwnd = int(top.wm_frame(), 16)
+            ex = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            ctypes.windll.user32.SetWindowLongW(
+                hwnd, GWL_EXSTYLE,
+                ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED)
+
+            self.overlay = top
+            self.overlay_canvas = cv
+            self._overlay_rect = None
+            self._overlay_dirty = True
+            self._overlay_gen += 1
+            self._poll_overlay()
+        except Exception as e:
+            self._log(f"叠加层启动失败：{e}")
+            self.overlay = None
+
+    def _destroy_overlay(self):
+        if self.overlay is not None:
+            try:
+                self.overlay.destroy()
+            except Exception:
+                pass
+        self.overlay = None
+        self.overlay_canvas = None
+        self._overlay_rect = None
+        self._overlay_gen += 1
+
+    def _find_scrcpy_hwnd(self):
+        """找投屏窗口句柄。
+
+        scrcpy 启动时会额外开一个控制台窗口，标题形如
+        「scrcpy - MikuPhone」，也含目标标题。按标题搜索会先撞上它，
+        轨迹就贴到控制台上去了。所以这里排除控制台/终端类窗口，
+        并优先选标题完全相同的那个。
+        """
+        title = (self.var_title.get() or "MikuPhone").strip().lower()
+        user32 = ctypes.windll.user32
+        exact, fuzzy = [], []
+        # 控制台与终端宿主窗口的类名，都要排掉
+        skip_cls = ("console", "cascadia", "windowsterminal", "conhost")
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def cb(hwnd, _):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            low = buf.value.strip().lower()
+            if title not in low:
+                return True
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls, 256)
+            cls_low = cls.value.lower()
+            if any(k in cls_low for k in skip_cls):
+                return True
+            (exact if low == title else fuzzy).append(int(hwnd))
+            return True
+
+        user32.EnumWindows(cb, 0)
+        # 精确匹配优先；但它可能是缩小的（客户区不足），所以两个列表都试
+        for hwnd in (exact + fuzzy):
+            rc = wintypes.RECT()
+            if user32.GetClientRect(hwnd, ctypes.byref(rc)):
+                if rc.right - rc.left >= 80 and rc.bottom - rc.top >= 80:
+                    return hwnd
+        return 0
+
+    def _scrcpy_rect(self):
+        """找投屏窗口**画面区域**的屏幕矩形；找不到返回 None。
+
+        不能用 GetWindowRect：那个含标题栏和边框，轨迹会整体上移一条标题栏，
+        和手机画面错位。改用 GetClientRect + ClientToScreen 取纯净的画面区。
+        """
+        hwnd = self._find_scrcpy_hwnd()
+        if not hwnd:
+            return None
+        user32 = ctypes.windll.user32
+        rc = wintypes.RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rc)):
+            return None
+        pt = wintypes.POINT(0, 0)
+        if not user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+            return None
+        w, h = rc.right - rc.left, rc.bottom - rc.top
+        if w < 80 or h < 80:
+            return None
+        return int(pt.x), int(pt.y), int(w), int(h)
+
+    def _poll_overlay(self):
+        gen = self._overlay_gen
+        if self.overlay is None:
+            return
+        rect = self._scrcpy_rect() if self.cfg.get("overlay_enabled") else None
+        if rect is None:
+            try:
+                self.overlay.withdraw()
+            except Exception:
+                pass
+        else:
+            moved = rect != self._overlay_rect
+            if moved:
+                self._overlay_rect = rect
+                x, y, w, h = rect
+                try:
+                    self.overlay.geometry(f"{w}x{h}+{x}+{y}")
+                    self.overlay.deiconify()
+                except Exception:
+                    pass
+            # 只有窗口挪了或轨迹变了才重画，否则每秒重绘 5 次会闪
+            if moved or self._overlay_dirty:
+                self._overlay_dirty = False
+                self._paint_overlay(rect)
+        # 叠加层被关掉又打开时，老的轮询要自动退场，避免两个循环并存
+        if gen != self._overlay_gen:
+            return
+        self.root.after(200, self._poll_overlay)
+
+    def _paint_overlay(self, rect):
+        cv = self.overlay_canvas
+        if cv is None:
+            return
+        x, y, w, h = rect
+        cv.delete("all")
+        cv.configure(width=w, height=h)
+
+        def to_px(nx, ny):
+            return nx * w, ny * h
+
+        traces = getattr(self, "_traces", [])[-int(self.cfg.get("overlay_track_count", 3) or 3):]
+        for trace in traces:
+            if len(trace) < 2:
+                continue
+            flat = []
+            for nx, ny in trace:
+                px, py = to_px(nx, ny)
+                flat.extend([px, py])
+            cv.create_line(*flat, fill="#9ca3af", width=2, smooth=True,
+                           splinesteps=20, capstyle="round")
+
+        path = clamp_norm_path(self.cfg.get("swipe_path") or [])
+        if len(path) < 2:
+            path = direction_preset_path(self.var_swipe_dir.get(),
+                                         int(self.var_swipe_pct.get()))
+        flat = []
+        for nx, ny in path:
+            px, py = to_px(nx, ny)
+            flat.extend([px, py])
+        cv.create_line(*flat, fill="#f97316", width=max(4, w // 90), smooth=True,
+                       splinesteps=24, capstyle="round", joinstyle="round")
+
+        rr = max(8, w // 40)
+        for (nx, ny), col in ((path[0], "#22c55e"), (path[-1], "#ef4444")):
+            px, py = to_px(nx, ny)
+            cv.create_oval(px - rr, py - rr, px + rr, py + rr, fill="white", outline="")
+            cv.create_oval(px - rr + 5, py - rr + 5, px + rr - 5, py + rr - 5,
+                           fill=col, outline="")
+
+    def _sync_overlay(self):
+        """标记叠加层需要重画，下一次轮询会处理。"""
+        self._overlay_dirty = True
 
     # ---------------------------------------------------------- 回调
     def _on_size(self, _=None):
@@ -587,42 +1129,23 @@ class Panel:
         """循环滑动用哪个设备。"""
         return self._selected_serial()
 
-    def _jittered_swipe(self, frm, to, pos_jitter, gesture_ms, gesture_jitter_ms, screen):
-        """在基准起止点附近做随机偏移，并随机化手势时长。
-
-        人手不会每次都从同一个像素出发、用同样的速度划同样的距离；
-        每次重新采样可以避免轨迹过于规律。
-        """
-        width, height = screen
-        pj = max(0, int(pos_jitter))
-        if pj > 0:
-            frm = (min(width - 2, max(2, frm[0] + random.randint(-pj, pj))),
-                   min(height - 2, max(2, frm[1] + random.randint(-pj, pj))))
-            to = (min(width - 2, max(2, to[0] + random.randint(-pj // 2, pj // 2))),
-                  min(height - 2, max(2, to[1] + random.randint(-pj // 2, pj // 2))))
-        gj = max(0, int(gesture_jitter_ms))
-        duration = max(50, int(gesture_ms) + (random.randint(-gj, gj) if gj > 0 else 0))
-        return frm, to, duration
-
     def _swipe_geometry(self, width, height):
         """按方向和百分比算出起止点。"""
-        direction = self.var_swipe_dir.get()
-        pct = min(90, max(5, int(self.var_swipe_pct.get()))) / 100
-        span = height if direction in ("up", "down") else width
-        travel = int(span * pct)
-        cx, cy = width // 2, height // 2
-        half = travel // 2
-        if direction == "up":
-            frm, to = (cx, cy + half), (cx, cy - half)
-        elif direction == "down":
-            frm, to = (cx, cy - half), (cx, cy + half)
-        elif direction == "left":
-            frm, to = (cx + half, cy), (cx - half, cy)
-        else:
-            frm, to = (cx - half, cy), (cx + half, cy)
-        # 夹到屏幕内，避免长距离滑出面板
-        clamp = lambda p: (min(width - 2, max(2, p[0])), min(height - 2, max(2, p[1])))
-        return clamp(frm), clamp(to), travel
+        pts = direction_preset_path(self.var_swipe_dir.get(),
+                                    int(self.var_swipe_pct.get()))
+        pix = path_to_pixels(pts, width, height)
+        frm, to = pix[0], pix[-1]
+        travel = int(round(abs(frm[1] - to[1]) if self.var_swipe_dir.get() in ("up", "down")
+                           else abs(frm[0] - to[0])))
+        return frm, to, travel
+
+    def _resolve_swipe_path(self, width, height):
+        """当前生效的轨迹：画板里画过就用画的，否则用方向预设。返回 (归一化点, 来源)。"""
+        path = clamp_norm_path(self.cfg.get("swipe_path") or [])
+        if len(path) >= 2:
+            return path, "画板"
+        return direction_preset_path(self.var_swipe_dir.get(),
+                                     int(self.var_swipe_pct.get())), "方向预设"
 
     def _swipe_start(self):
         if self._swipe_active:
@@ -686,6 +1209,7 @@ class Panel:
 
         frm, to, travel = self._swipe_geometry(width, height)
         direction = self.var_swipe_dir.get()
+        path_norm, path_source = self._resolve_swipe_path(width, height)
 
         self.cfg.update({
             "swipe_direction": direction,
@@ -703,6 +1227,8 @@ class Panel:
         # 不新建线程：把任务交给常驻的工作线程，只翻转“该不该滑”的标记。
         self._swipe_job = {
             "serial": serial,
+            "path": path_norm,
+            "path_source": path_source,
             "frm": frm,
             "to": to,
             "interval": interval,
@@ -724,6 +1250,7 @@ class Panel:
         self.btn_swipe_stop.config(state="normal")
         self._set_swipe_inputs_enabled(False)
         self._log(f"开始循环滑动：{direction}，{travel}px，起点{frm} 终点{to}")
+        self._log(f"  轨迹来源：{path_source}，共 {len(path_norm)} 个点")
         self._log(f"  间隔 {interval:g}s" + (f" + 0~{jitter_ms}ms 随机" if jitter_ms > 0 else "（固定）"))
         limit = []
         if max_count is not None:
@@ -787,14 +1314,20 @@ class Panel:
             return "达到时长"
 
         adb_cmd = [str(ADB_EXE), *(('-s', job["serial"]) if job["serial"] else ())]
-        # 每次滑动都重新算起止点和时长，让轨迹不像机器
-        frm, to, gesture = self._jittered_swipe(
-            job["frm"], job["to"], job["pos_jitter"],
-            job["gesture_ms"], job["gesture_jitter_ms"], job["screen"])
-        run_hidden(
-            [*adb_cmd, 'shell', 'input', 'swipe',
-             str(frm[0]), str(frm[1]), str(to[0]), str(to[1]), str(gesture)],
-            capture_output=True, timeout=25)
+        width, height = job["screen"]
+        gesture = max(50, int(job["gesture_ms"]) +
+                      (random.randint(-job["gesture_jitter_ms"], job["gesture_jitter_ms"])
+                       if job["gesture_jitter_ms"] > 0 else 0))
+
+        # 每轮重新抖动整条路径，轨迹不会一模一样
+        pix = jitter_path(job["path"], job["pos_jitter"], width, height)
+        self._dispatch_swipe(adb_cmd, pix, gesture)
+
+        # 记下这一轮实际滑过的归一化轨迹，供面板画板与叠加层回显
+        actual = [(min(1.0, max(0.0, x / width)), min(1.0, max(0.0, y / height)))
+                  for x, y in pix]
+        self.root.after(0, lambda a=actual: self._record_trace(a))
+
         job["done"] += 1
         n = job["done"]
         self.root.after(0, lambda: self.lbl_swipe.config(
@@ -825,6 +1358,34 @@ class Panel:
             self._swipe_active = False
             return "已停止"
         return None
+
+    def _dispatch_swipe(self, adb_cmd, pix_pts, gesture_ms):
+        """按路径点数选执行方式。
+
+        - 2 个点：仍然走 input swipe，与原版行为完全一致
+        - 多个点：拼成**一条** adb shell 命令，用 motionevent 连续下发。
+          拆成多次 adb 调用会切断手势，所以必须合成一条。
+        """
+        if len(pix_pts) <= 2:
+            frm, to = pix_pts[0], pix_pts[-1]
+            run_hidden(
+                [*adb_cmd, 'shell', 'input', 'swipe',
+                 str(frm[0]), str(frm[1]), str(to[0]), str(to[1]), str(gesture_ms)],
+                capture_output=True, timeout=25)
+            return
+
+        pts = resample_path(pix_pts, min(30, max(8, len(pix_pts))))
+        # motionevent 没有时长参数，只能靠点间 sleep 把总时长凑出来
+        per_gap = max(0.0, (gesture_ms / 1000.0) / max(1, len(pts) - 1))
+        sleep_s = f"{per_gap:.3f}"
+        parts = [f"input motionevent DOWN {pts[0][0]} {pts[0][1]}"]
+        for x, y in pts[1:-1]:
+            parts.append(f"sleep {sleep_s}")
+            parts.append(f"input motionevent MOVE {x} {y}")
+        parts.append(f"sleep {sleep_s}")
+        parts.append(f"input motionevent UP {pts[-1][0]} {pts[-1][1]}")
+        script = "; ".join(parts)
+        run_hidden([*adb_cmd, 'shell', script], capture_output=True, timeout=40)
 
     def _swipe_finished(self, done, elapsed, reason):
         self._swipe_active = False
@@ -1314,6 +1875,7 @@ class Panel:
         self._swipe_wake.set()
         # 让 show-watcher 线程退出，避免它对已销毁的窗口调用 root.after
         _show_watch_quit.set()
+        self._destroy_overlay()
         if self.tray:
             try:
                 self.tray.stop()
