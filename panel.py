@@ -284,8 +284,8 @@ DEFAULT_CONFIG = {
     "swipe_minutes": "",
     # 自定义轨迹：归一化坐标 [[x,y], ...]，空列表表示用「方向 + 百分比」预设
     "swipe_path": [],
-    # 投屏窗口上的轨迹叠加层
-    "overlay_enabled": False,
+    # 投屏窗口上的轨迹叠加层（默认开，打开 scrcpy 就能直接看到轨迹）
+    "overlay_enabled": True,
     # 叠加层里保留几次历史轨迹
     "overlay_track_count": 3,
 }
@@ -489,9 +489,18 @@ class Panel:
 
         self.param_page = ScrollFrame(self.nb)
         self.trace_page = ttk.Frame(self.nb)
-        self.nb.add(self.param_page, text="参数")
-        self.nb.add(self.trace_page, text="轨迹")
+        self.nb.add(self.param_page, text="  参数  ")
+        self.nb.add(self.trace_page, text="  轨迹  ")
         body = self.param_page.inner
+
+        # 标签页本身太不显眼，容易以为没有这个功能；在滑动区上方再放一个
+        # 显眼的入口按钮，点一下直接翻到轨迹页
+        hint = ttk.Frame(body)
+        hint.pack(fill="x", padx=10, pady=(2, 0))
+        ttk.Button(hint, text="查看 / 绘制滑动轨迹 →",
+                   command=self._show_trace_page).pack(side="left")
+        ttk.Label(hint, text="（在画板里拖一条线，就会按它滑）",
+                  foreground="gray").pack(side="left", padx=6)
 
         # 显示参数
         disp = ttk.LabelFrame(body, text="显示")
@@ -710,6 +719,14 @@ class Panel:
         logf.pack(fill="both", expand=False, **pad)
         self.txt_log = tk.Text(logf, height=7, font=("Consolas", 8), wrap="word")
         self.txt_log.pack(fill="both", expand=True, padx=6, pady=6)
+
+    def _show_trace_page(self):
+        """切到轨迹页并重画，让用户立刻看到轨迹长什么样。"""
+        try:
+            self.nb.select(self.trace_page)
+        except Exception:
+            pass
+        self.root.after(30, self._redraw_trace)
 
     def _build_trace_page(self):
         """轨迹页：一块能画能拖的画板，加几个操作按钮。"""
