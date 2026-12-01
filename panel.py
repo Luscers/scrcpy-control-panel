@@ -1216,7 +1216,8 @@ class Panel:
         self._log("选项已变更，正在重启 scrcpy...")
 
         def worker():
-            self._stop()
+            # 直接调阻塞版：这里本来就在后台线程，_stop() 会另起线程反而乱
+            self._stop_blocking()
             time.sleep(0.4)
             self.root.after(0, self._start)
 
@@ -1308,6 +1309,23 @@ class Panel:
             time.sleep(0.5)
         self.root.after(0, lambda: self._log("⚠️ 没找到 scrcpy 窗口"))
 
+    def _halt_swipe(self, timeout=1.5, tag="[0/4]"):
+        """停掉循环滑动并等它真正停下。
+
+        「停止」和「安全停止」都必须先走这一步：scrcpy 停了但滑动还在，
+        它会继续每几秒发一次 adb shell input swipe，把刚清理掉的东西又拉起来。
+        返回 True 表示已停下。
+        """
+        if not self._swipe_active:
+            return True
+        self._log(f"{tag} 停止循环滑动...")
+        self._swipe_cancel.set()
+        if self._wait_swipe_stopped(timeout):
+            self._log("      滑动已停止")
+            return True
+        self._log(f"      ⚠️ 滑动未在 {timeout:g} 秒内停下")
+        return False
+
     def _safe_stop(self):
         """安全停止：停滑动 + 停 scrcpy + 清转发 + 清手机文件 + 停 adb。
 
@@ -1337,13 +1355,7 @@ class Panel:
         try:
             # 关键：先把滑动停掉，否则它每几秒执行一次 adb shell，
             # 会把下面 kill-server 的结果立刻推翻。
-            if self._swipe_active:
-                self._log("[0/4] 停止循环滑动...")
-                self._swipe_cancel.set()
-                if self._wait_swipe_stopped(1.5):
-                    self._log("      滑动已停止")
-                else:
-                    self._log("      ⚠️ 滑动未在 1.5 秒内停下，继续流程")
+            self._halt_swipe(1.5, "[0/4]")
 
             self._log("[1/4] 停止 scrcpy...")
             self.watch_stop.set()
@@ -1427,9 +1439,16 @@ class Panel:
         except Exception:
             pass
 
-    def _stop(self):
+    def _stop_blocking(self):
+        """真正的停止动作：先停滑动，再停 scrcpy。
 
+        只能从后台线程调用。以前这段跑在 GUI 线程上，而滑动线程要靠
+        root.after 回到 GUI 线程才能把 _swipe_active 置 False——
+        两边互相等，结果 _halt_swipe 白白等满 1.5 秒还等不到。
+        """
         self.watch_stop.set()
+        # 顺序不能反：滑动不依赖 scrcpy 窗口，scrcpy 停了它照样发 adb 命令
+        self._halt_swipe(1.5, "[停止]")
         if self.proc and self.proc.poll() is None:
             try:
                 self.proc.terminate()
@@ -1440,6 +1459,29 @@ class Panel:
                 pass
         self.proc = None
         self.hwnd = 0
+
+    def _stop(self):
+        """停止 scrcpy（GUI 入口）。
+
+        用户点「停止」的意图是「这一整套都停下来」，所以必须先结束循环滑动。
+        整个过程放到后台线程：等滑动停下需要时间，占着 GUI 线程会卡界面。
+        """
+        if self._busy:
+            return
+        self._busy = True
+        self._sync_ui_state()
+
+        def worker():
+            try:
+                self._stop_blocking()
+            finally:
+                self.root.after(0, self._stop_done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _stop_done(self):
+        """普通停止收尾（GUI 线程）。"""
+        self._busy = False
         # 普通停止不算「安全停止」，adb 仍可用，启动按钮应立即可用
         self._safe_stopped = False
         self._sync_ui_state()
@@ -1597,7 +1639,11 @@ class Panel:
             except Exception:
                 pass
             self.tray = None
-        self._stop()
+        # 退出时直接走阻塞版：没有 GUI 可等，_stop() 的异步收尾也来不及跑
+        try:
+            self._stop_blocking()
+        except Exception:
+            pass
         try:
             self.root.destroy()
         except Exception:
