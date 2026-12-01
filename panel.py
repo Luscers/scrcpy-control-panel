@@ -250,6 +250,50 @@ class WinOpacity:
         ctypes.windll.user32.EnumWindows(cb, 0)
         return result[0] if result else 0
 
+    @staticmethod
+
+    def find_window_by_pid(pid: int) -> int:
+        """按进程 ID 找它的顶层可见窗口。
+
+        透明度不能再靠标题找窗口：用户改了「窗口标题」就找不到了。
+        scrcpy 主窗口属于我们启动的那个进程，按 pid 匹配稳得多。
+        同一个程序可能有多个窗口（如控制台），取面积最大的那个。
+        """
+        if not pid:
+            return 0
+        best = {"hwnd": 0, "area": 0}
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def cb(hwnd, _):
+            owner = wintypes.DWORD()
+            ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value != pid:
+                return True
+            if not ctypes.windll.user32.IsWindowVisible(hwnd):
+                return True
+            r = wintypes.RECT()
+            if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                return True
+            area = (r.right - r.left) * (r.bottom - r.top)
+            if area > best["area"]:
+                best["hwnd"], best["area"] = int(hwnd), area
+            return True
+
+        try:
+            ctypes.windll.user32.EnumWindows(cb, 0)
+        except Exception:
+            return 0
+        return best["hwnd"]
+
+    @classmethod
+
+    def is_window(cls, hwnd: int) -> bool:
+        """句柄是否还是一个有效的窗口。"""
+        try:
+            return bool(hwnd) and bool(ctypes.windll.user32.IsWindow(hwnd))
+        except Exception:
+            return False
+
 
 # ============================================================ GUI
 class Panel:
@@ -271,6 +315,16 @@ class Panel:
         self._swipe_active = False              # 当前是否有任务在跑
         self._swipe_job = None                  # 当前任务的参数快照
 
+        # 状态机的真实来源。所有控件的启用与否都由 _sync_ui_state() 从这里推导，
+        # 不再散落到各个回调里各自设置——那正是漏刷新的根源。
+        self._safe_stopped = False   # 安全停止完成，adb 已释放
+        self._swipe_done = 0         # 累计完成次数（独立于 _swipe_job，避免残留）
+        self._swipe_fails = 0        # 当前连续失败次数
+        self._busy = False           # 安全停止等耗时操作进行中，锁住全部按钮
+        self._device_ok = None       # 设备状态：True/False/None（未知）
+        self._device_text = "检测中..."
+        self._device_color = "gray"
+
         root.title("scrcpy 控制面板")
         root.geometry("470x960")
         root.resizable(False, False)
@@ -289,6 +343,9 @@ class Panel:
         self._swipe_thread = threading.Thread(target=self._swipe_loop, daemon=True)
         self._swipe_thread.start()
 
+        # 状态轮询：既负责兜底刷新所有控件，也负责发现 scrcpy 被外部关闭
+        self._ui_tick()
+
     # ---------------------------------------------------------- 构建界面
     def _build(self):
         pad = {"padx": 12, "pady": 4}
@@ -304,8 +361,9 @@ class Panel:
         self.cmb_device = ttk.Combobox(row, textvariable=self.var_device,
                                        state="readonly", width=34)
         self.cmb_device.pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="刷新", width=6,
-                   command=self._refresh_devices).pack(side="left", padx=(4, 0))
+        self.btn_refresh = ttk.Button(row, text="刷新", width=6,
+                                      command=self._refresh_devices)
+        self.btn_refresh.pack(side="left", padx=(4, 0))
 
         self.lbl_device = ttk.Label(top, text="检测中...", font=("Consolas", 9))
         self.lbl_device.pack(anchor="w", padx=10, pady=(2, 6))
@@ -419,6 +477,8 @@ class Panel:
         ttl.pack(fill="x", **pad)
         self.var_title = tk.StringVar(value=self.cfg["window_title"])
         ttk.Entry(ttl, textvariable=self.var_title).pack(fill="x", padx=10, pady=6)
+        # 标题是启动参数（--window-title），改了要重启才生效
+        self.var_title.trace_add("write", lambda *_: self._on_restart_needed())
 
         # 自动重启开关
         rest = ttk.Frame(self.root)
@@ -437,17 +497,21 @@ class Panel:
         self.var_swipe_dir = tk.StringVar(value=self.cfg.get("swipe_direction", "up"))
         dirs = [("上滑（看下面）", "up"), ("下滑（刷新）", "down"),
                 ("左滑", "left"), ("右滑", "right")]
+        self.swipe_dir_radios = []
         for label, val in dirs:
-            ttk.Radiobutton(row, text=label, value=val,
-                            variable=self.var_swipe_dir).pack(side="left", padx=(0, 6))
+            rb = ttk.Radiobutton(row, text=label, value=val,
+                                 variable=self.var_swipe_dir)
+            rb.pack(side="left", padx=(0, 6))
+            self.swipe_dir_radios.append(rb)
 
         row = ttk.Frame(swipe)
         row.pack(fill="x", padx=10, pady=3)
         ttk.Label(row, text="距离", width=8).pack(side="left")
         self.var_swipe_pct = tk.IntVar(value=self.cfg.get("swipe_percent", 60))
-        ttk.Scale(row, from_=10, to=90, orient="horizontal",
-                  variable=self.var_swipe_pct,
-                  command=self._on_swipe_pct).pack(side="left", fill="x", expand=True)
+        self.scale_swipe_pct = ttk.Scale(row, from_=10, to=90, orient="horizontal",
+                                         variable=self.var_swipe_pct,
+                                         command=self._on_swipe_pct)
+        self.scale_swipe_pct.pack(side="left", fill="x", expand=True)
         self.lbl_swipe_pct = ttk.Label(row, text=f"{self.cfg.get('swipe_percent', 60)}%", width=6)
         self.lbl_swipe_pct.pack(side="left")
 
@@ -718,11 +782,11 @@ class Panel:
         }
         self._swipe_cancel.clear()
         self._swipe_active = True
+        self._swipe_done = 0
+        self._swipe_fails = 0
         self._swipe_wake.set()
 
-        self.btn_swipe_start.config(state="disabled")
-        self.btn_swipe_stop.config(state="normal")
-        self._set_swipe_inputs_enabled(False)
+        self._sync_ui_state()
         self._log(f"开始循环滑动：{direction}，{travel}px，起点{frm} 终点{to}")
         self._log(f"  间隔 {interval:g}s" + (f" + 0~{jitter_ms}ms 随机" if jitter_ms > 0 else "（固定）"))
         limit = []
@@ -791,18 +855,43 @@ class Panel:
         frm, to, gesture = self._jittered_swipe(
             job["frm"], job["to"], job["pos_jitter"],
             job["gesture_ms"], job["gesture_jitter_ms"], job["screen"])
-        run_hidden(
-            [*adb_cmd, 'shell', 'input', 'swipe',
-             str(frm[0]), str(frm[1]), str(to[0]), str(to[1]), str(gesture)],
-            capture_output=True, timeout=25)
-        job["done"] += 1
-        n = job["done"]
-        self.root.after(0, lambda: self.lbl_swipe.config(
-            text=f"运行中... 已滑 {n} 次", foreground="darkgreen"))
-        self.root.after(0, lambda: self._log(f"  第 {n} 次滑动完成"))
-        self.root.after(0, self._sync_tray_swipe)
+        try:
+            r = run_hidden(
+                [*adb_cmd, 'shell', 'input', 'swipe',
+                 str(frm[0]), str(frm[1]), str(to[0]), str(to[1]), str(gesture)],
+                capture_output=True, timeout=25)
+            rc = r.returncode
+            err = (r.stderr or b"")
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", "replace")
+        except Exception as e:
+            rc, err = -1, str(e)
 
-        if job["max_count"] is not None and n >= job["max_count"]:
+        # 失败不能当成功：设备断开、adb 被杀、权限不足都会让 swipe 返回非零。
+        # 以前不检查返回码，界面会显示「第 200 次滑动完成」而实际一次没滑成。
+        if rc != 0:
+            self._swipe_fails += 1
+            fails = self._swipe_fails
+            msg = (err or "").strip().splitlines()
+            detail = msg[0] if msg else f"返回码 {rc}"
+            self.root.after(0, lambda d=detail, f=fails: self._on_swipe_failed(d, f))
+            if fails >= 3:
+                self._swipe_active = False
+                return "连续失败"
+            # 失败不计数，但照常等一个间隔再试
+            self.root.after(0, lambda: self.lbl_swipe.config(
+                text=f"滑动失败（连续 {fails} 次）", foreground="red"))
+        else:
+            self._swipe_fails = 0
+            self._swipe_done += 1
+            job["done"] += 1
+            n = job["done"]
+            self.root.after(0, lambda: self.lbl_swipe.config(
+                text=f"运行中... 已滑 {n} 次", foreground="darkgreen"))
+            self.root.after(0, lambda: self._log(f"  第 {n} 次滑动完成"))
+            self.root.after(0, self._sync_tray_swipe)
+
+        if job["max_count"] is not None and job["done"] >= job["max_count"]:
             self._swipe_active = False
             return "达到次数"
         if job["deadline"] is not None and time.time() >= job["deadline"]:
@@ -826,18 +915,34 @@ class Panel:
             return "已停止"
         return None
 
+    def _on_swipe_failed(self, detail, fails):
+        """滑动失败的回调（GUI 线程）。"""
+        self._log(f"  ❌ 滑动失败（连续 {fails} 次）：{detail}")
+        if fails >= 3:
+            self._log("  连续失败 3 次，自动停止滑动")
+        self._sync_ui_state()
+
     def _swipe_finished(self, done, elapsed, reason):
         self._swipe_active = False
-        self.btn_swipe_start.config(state="normal")
-        self.btn_swipe_stop.config(state="disabled")
-        self._set_swipe_inputs_enabled(True)
-        self.lbl_swipe.config(text=f"已停止（{done} 次 / {elapsed} 秒）", foreground="gray")
+        # 清掉任务快照，避免托盘菜单继续读上一轮的 done 计数
+        self._swipe_job = None
+        self._swipe_fails = 0
+        self.lbl_swipe.config(
+            text=f"已停止（{done} 次 / {elapsed} 秒 / {reason}）", foreground="gray")
         self._log(f"滑动结束：{done} 次，用时 {elapsed} 秒，原因：{reason}")
+        self._sync_ui_state()
         self._sync_tray_swipe()
 
     def _swipe_stop(self):
         self._swipe_cancel.set()
         self._log("正在停止滑动...")
+
+    def _wait_swipe_stopped(self, timeout=1.0):
+        """等滑动线程真正停下。安全停止前必须先等，否则它会把 adb 又拉起来。"""
+        deadline = time.time() + timeout
+        while self._swipe_active and time.time() < deadline:
+            time.sleep(0.02)
+        return not self._swipe_active
 
     # ---------------------------------------------------------- 设备
     def _check_device(self):
@@ -849,71 +954,93 @@ class Panel:
                          if l.strip() and "List of" not in l and "daemon" not in l and "*" not in l]
                 if lines:
                     dev = lines[0]
-                    self.root.after(0, lambda: self.lbl_device.config(
-                        text=f"✅ {dev}", foreground="darkgreen"))
+                    self.root.after(0, lambda d=dev: self._set_device_state(
+                        True, f"✅ {d}", "darkgreen"))
                     # 设备有变化时同步刷新下拉框，避免选着已拔掉的设备
                     self.root.after(0, self._refresh_devices)
                 else:
-                    self.root.after(0, lambda: self.lbl_device.config(
-                        text="❌ 未检测到设备（请插 USB 并开启调试）", foreground="red"))
+                    self.root.after(0, lambda: self._set_device_state(
+                        False, "❌ 未检测到设备（请插 USB 并开启调试）", "red"))
             except Exception as e:
-                self.root.after(0, lambda: self.lbl_device.config(
-                    text=f"❌ adb 出错: {e}", foreground="red"))
+                self.root.after(0, lambda err=e: self._set_device_state(
+                    False, f"❌ adb 出错: {err}", "red"))
         threading.Thread(target=run, daemon=True).start()
 
     def _list_devices(self):
+        """打印设备列表。放后台线程，避免 adb 慢时卡住界面。"""
         self._log("--- adb devices ---")
-        try:
-            r = run_hidden([str(ADB_EXE), "devices", "-l"], capture_output=True,
+
+        def run():
+            try:
+                r = run_hidden([str(ADB_EXE), "devices", "-l"], capture_output=True,
                                text=True, timeout=15, encoding="utf-8", errors="replace")
-            for line in r.stdout.splitlines():
-                if line.strip():
-                    self._log(f"  {line.strip()}")
-        except Exception as e:
-            self._log(f"  失败: {e}")
+                for line in (r.stdout or "").splitlines():
+                    if line.strip():
+                        lp = line.strip()
+                        self.root.after(0, lambda l=lp: self._log(f"  {l}"))
+            except Exception as e:
+                self.root.after(0, lambda err=e: self._log(f"  失败: {err}"))
+        threading.Thread(target=run, daemon=True).start()
 
     def _refresh_devices(self):
-        """刷新设备下拉框：第一项恒为“自动”，其余按 adb 列表填充。"""
-        items = ["自动"]
-        try:
-            r = run_hidden([str(ADB_EXE), "devices", "-l"], capture_output=True,
-                           text=True, timeout=15, encoding="utf-8", errors="replace")
-            for line in (r.stdout or "").splitlines():
-                line = line.strip()
-                if not line or line.startswith("List of") or line.startswith("*"):
-                    continue
-                parts = line.split()
-                if len(parts) < 2:
-                    continue
-                serial, state = parts[0], parts[1]
-                model = ""
-                for p in parts[2:]:
-                    if p.startswith("model:"):
-                        model = p.split(":", 1)[1]
-                        break
-                tag = f"{model} ({serial})" if model else serial
-                if state != "device":
-                    tag += f" [{state}]"
-                items.append(tag)
-        except Exception as e:
-            self._log(f"刷新设备失败：{e}")
+        """刷新设备下拉框：第一项恒为“自动”，其余按 adb 列表填充。
 
+        走后台线程：adb 首次连接可能耗时数秒，同步调用会把界面冻住。
+        """
+        def run():
+            items = ["自动"]
+            try:
+                r = run_hidden([str(ADB_EXE), "devices", "-l"], capture_output=True,
+                               text=True, timeout=15, encoding="utf-8", errors="replace")
+                for line in (r.stdout or "").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("List of") or line.startswith("*"):
+                        continue
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    serial, state = parts[0], parts[1]
+                    model = ""
+                    for p in parts[2:]:
+                        if p.startswith("model:"):
+                            model = p.split(":", 1)[1]
+                            break
+                    tag = f"{model} ({serial})" if model else serial
+                    if state != "device":
+                        tag += f" [{state}]"
+                    items.append(tag)
+            except Exception as e:
+                self.root.after(0, lambda err=e: self._log(f"刷新设备失败：{err}"))
+            self.root.after(0, lambda it=items: self._apply_device_list(it))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _apply_device_list(self, items):
+        """把设备列表写进下拉框（GUI 线程）。"""
         current = self.var_device.get()
         self.cmb_device["values"] = items
         if current not in items:
             self.var_device.set(items[0])
         self._log(f"设备列表已刷新：{len(items) - 1} 台")
+        self._sync_ui_state()
 
     def _set_swipe_inputs_enabled(self, enabled: bool):
-        """滑动运行中锁住参数输入，避免改了以为生效。"""
+        """滑动运行中锁住参数输入，避免改了以为生效。
+
+        方向单选与距离滑块也必须锁：它们直接决定起止点，
+        运行中允许改却不会生效，比锁住更容易让人困惑。
+        """
         state = "normal" if enabled else "disabled"
-        for widget in (getattr(self, "spn_swipe_interval", None),
-                       getattr(self, "spn_swipe_jitter", None),
-                       getattr(self, "spn_swipe_pos_jitter", None),
-                       getattr(self, "spn_swipe_gesture", None),
-                       getattr(self, "spn_swipe_gesture_jitter", None),
-                       getattr(self, "ent_swipe_count", None),
-                       getattr(self, "ent_swipe_minutes", None)):
+        widgets = [getattr(self, "spn_swipe_interval", None),
+                   getattr(self, "spn_swipe_jitter", None),
+                   getattr(self, "spn_swipe_pos_jitter", None),
+                   getattr(self, "spn_swipe_gesture", None),
+                   getattr(self, "spn_swipe_gesture_jitter", None),
+                   getattr(self, "ent_swipe_count", None),
+                   getattr(self, "ent_swipe_minutes", None),
+                   getattr(self, "scale_swipe_pct", None)]
+        widgets.extend(getattr(self, "swipe_dir_radios", []) or [])
+        for widget in widgets:
             if widget is not None:
                 try:
                     widget.config(state=state)
@@ -921,13 +1048,107 @@ class Panel:
                     pass
 
     def _update_scrcpy_buttons(self, running: bool):
-        """按 scrcpy 是否运行，统一设置三个按钮的状态。
+        """兼容旧调用点：统一交给 _sync_ui_state 推导真实状态。
 
-        安全停止在未运行时可点没有意义，还会把 adb 服务一起停掉。
+        以前这里是三个按钮各设一次，谁改了状态就得记得再调一次，
+        漏一处界面就卡住。现在只做转发，规则集中在 _sync_ui_state。
         """
-        self.btn_start.config(state="disabled" if running else "normal")
-        self.btn_stop.config(state="normal" if running else "disabled")
-        self.btn_safe.config(state="normal" if running else "disabled")
+        self._sync_ui_state()
+
+    # ---------------------------------------------------------- 状态机
+    def _sync_ui_state(self):
+        """唯一的控件状态推导处。
+
+        不缓存状态，每次调用都从真实来源重新算：
+          - scrcpy 是否在跑（proc.poll()）
+          - 滑动是否在进行（_swipe_active）
+          - 是否刚做过安全停止（adb 已释放，需刷新设备才能再启动）
+          - 是否有耗时操作在跑（_busy）
+        因此任何一条路径即使漏了刷新，下一轮轮询（1 秒）也会自动纠正。
+        """
+        if self._really_quit:
+            return
+
+        running = bool(self.proc and self.proc.poll() is None)
+        swiping = bool(self._swipe_active)
+        busy = bool(self._busy)
+        blocked = self._safe_stopped and not running
+        # 安全停止后设备未刷新，此时启动大概率失败，所以禁用
+        can_start = (not running) and (not busy) and (not blocked)
+        can_stop = running and (not busy)
+        can_safe = running and (not busy)
+
+        def set_state(widget, normal: bool, disabled_state="disabled"):
+            if widget is None:
+                return
+            try:
+                widget.config(state="normal" if normal else disabled_state)
+            except Exception:
+                pass
+
+        set_state(self.btn_start, can_start)
+        set_state(self.btn_stop, can_stop)
+        set_state(self.btn_safe, can_safe)
+
+        # 滑动相关：运行中锁住全部参数输入，避免改了以为生效
+        editable = (not swiping) and (not busy)
+        set_state(self.btn_swipe_start, editable)
+        set_state(self.btn_swipe_stop, swiping)
+        self._set_swipe_inputs_enabled(editable)
+
+        # 设备下拉框与刷新：scrcpy 运行中或耗时操作中不允许改
+        dev_editable = (not running) and (not busy)
+        if self.cmb_device is not None:
+            try:
+                self.cmb_device.config(state="readonly" if dev_editable else "disabled")
+            except Exception:
+                pass
+        set_state(self.btn_refresh, dev_editable)
+
+        # 状态行文字
+        if busy:
+            text, color = "scrcpy: 处理中...", "orange"
+        elif self._safe_stopped and not running:
+            text, color = "scrcpy: 已安全停止（可拔线）", "darkgreen"
+        elif running:
+            text = "scrcpy: 运行中" if self.hwnd else "scrcpy: 启动中..."
+            color = "darkgreen" if self.hwnd else "orange"
+        else:
+            text, color = "scrcpy: 未运行", "gray"
+        try:
+            self.lbl_run.config(text=text, foreground=color)
+        except Exception:
+            pass
+
+        # 设备状态行
+        try:
+            self.lbl_device.config(text=self._device_text, foreground=self._device_color)
+        except Exception:
+            pass
+
+    def _ui_tick(self):
+        """每秒一次：兜底刷新控件 + 发现 scrcpy 被外部关闭。"""
+        if self._really_quit:
+            return
+        proc = self.proc
+        if proc is not None and proc.poll() is not None:
+            # scrcpy 自己退出了（崩溃或被外部关掉），把界面收回来
+            code = proc.returncode
+            self.proc = None
+            self.hwnd = 0
+            self._log(f"scrcpy 已退出（返回码 {code}），状态已重置")
+        self._sync_ui_state()
+        try:
+            self.root.after(1000, self._ui_tick)
+        except Exception:
+            pass
+
+    def _set_device_state(self, ok, text, color):
+        """记录设备状态，下一次 _sync_ui_state 会刷新到界面。"""
+        self._device_ok = ok
+        self._device_text = text
+        self._device_color = color
+        self._sync_ui_state()
 
     # ---------------------------------------------------------- 启动/停止
     def _build_args(self) -> list[str]:
@@ -984,15 +1205,22 @@ class Panel:
         self._restart_timer = self.root.after(800, self._do_restart)
 
     def _do_restart(self):
-        """执行重启"""
+        """执行重启。
+
+        原来这里直接 time.sleep(0.4) 停 400ms，GUI 会卡一下；改动频繁时
+        叠加起来很明显。改成后台线程做等待，主线程只更新状态。
+        """
         self._restart_timer = None
         if not (self.proc and self.proc.poll() is None):
             return
         self._log("选项已变更，正在重启 scrcpy...")
-        self.lbl_run.config(text="scrcpy: 重启中...", foreground="orange")
-        self._stop()
-        time.sleep(0.4)
-        self._start()
+
+        def worker():
+            self._stop()
+            time.sleep(0.4)
+            self.root.after(0, self._start)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _start(self):
         if self.proc and self.proc.poll() is None:
@@ -1037,8 +1265,7 @@ class Panel:
             messagebox.showerror("启动失败", str(e))
             return
 
-        self._update_scrcpy_buttons(True)
-        self.lbl_run.config(text="scrcpy: 启动中...", foreground="orange")
+        self._sync_ui_state()
 
         # 读输出
         threading.Thread(target=self._read_output, daemon=True).start()
@@ -1055,104 +1282,153 @@ class Panel:
                 self.root.after(0, lambda l=line: self._log(l))
 
     def _watch_window(self):
-        """等窗口出现，应用透明度"""
+        """等窗口出现，应用透明度。
+
+        优先按 pid 找窗口：用户改了「窗口标题」也不影响。
+        只在 pid 找不到时才退回按标题搜索（兼容老行为）。
+        """
         title = self.var_title.get() or "MikuPhone"
         for _ in range(40):   # 最多等 20 秒
             if self.watch_stop.is_set():
                 return
-            hwnd = WinOpacity.find_window(title)
+            hwnd = 0
+            if self.proc is not None:
+                hwnd = WinOpacity.find_window_by_pid(self.proc.pid)
+            if not hwnd:
+                hwnd = WinOpacity.find_window(title)
             if hwnd:
                 self.hwnd = hwnd
                 time.sleep(0.6)
                 pct = int(self.var_opacity.get())
                 ok = WinOpacity.set_opacity(hwnd, pct)
-                self.root.after(0, lambda: self._log(
-                    f"窗口已找到 hwnd={hwnd}，透明度 {pct}% {'✅' if ok else '❌'}"))
-                self.root.after(0, lambda: self.lbl_run.config(
-                    text="scrcpy: 运行中", foreground="darkgreen"))
+                self.root.after(0, lambda h=hwnd, p=pct, o=ok: self._log(
+                    f"窗口已找到 hwnd={h}，透明度 {p}% {'✅' if o else '❌'}"))
+                self.root.after(0, self._sync_ui_state)
                 return
             time.sleep(0.5)
         self.root.after(0, lambda: self._log("⚠️ 没找到 scrcpy 窗口"))
 
     def _safe_stop(self):
-        """安全停止：停 scrcpy + 清理转发 + 清理手机文件 + 停 adb 服务，然后可安全拔线"""
+        """安全停止：停滑动 + 停 scrcpy + 清转发 + 清手机文件 + 停 adb。
+
+        整个流程放到后台线程，主线程只负责锁按钮和更新状态。
+        原来 4 处 time.sleep 跑在 GUI 线程，面板会卡死 4 秒以上。
+
+        最后**不再调用 _check_device()**：它会执行 `adb devices`，
+        而 adb 客户端发现 server 不在会自动拉起 daemon——等于把刚释放的
+        USB 句柄又占回去，用户以为能拔线其实不能。
+        """
+        if self._busy:
+            return
+        if not (self.proc and self.proc.poll() is None):
+            # 没在跑就没必要走这套清理（尤其别停掉别人的 adb 服务）
+            messagebox.showinfo("提示", "scrcpy 未在运行")
+            return
+
+        self._busy = True
+        self._sync_ui_state()
         self._log("=" * 40)
         self._log("开始安全停止流程")
 
-        self._log("[1/4] 停止 scrcpy...")
-        self.watch_stop.set()
-        if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-                time.sleep(1.2)
-                if self.proc.poll() is None:
-                    self.proc.kill()
-                    time.sleep(0.5)
-                self._log("      scrcpy 已停止")
-            except Exception as e:
-                self._log(f"      停止失败: {e}")
-        else:
-            self._log("      scrcpy 未在运行")
-        self.proc = None
-        self.hwnd = 0
+        threading.Thread(target=self._safe_stop_worker, daemon=True).start()
 
-        self._log("[2/4] 清理端口转发...")
+    def _safe_stop_worker(self):
+        """安全停止的实际步骤（后台线程，不碰 GUI 控件）。"""
         try:
-            run_hidden([str(ADB_EXE), "forward", "--remove-all"],
+            # 关键：先把滑动停掉，否则它每几秒执行一次 adb shell，
+            # 会把下面 kill-server 的结果立刻推翻。
+            if self._swipe_active:
+                self._log("[0/4] 停止循环滑动...")
+                self._swipe_cancel.set()
+                if self._wait_swipe_stopped(1.5):
+                    self._log("      滑动已停止")
+                else:
+                    self._log("      ⚠️ 滑动未在 1.5 秒内停下，继续流程")
+
+            self._log("[1/4] 停止 scrcpy...")
+            self.watch_stop.set()
+            if self.proc and self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                    time.sleep(1.2)
+                    if self.proc.poll() is None:
+                        self.proc.kill()
+                        time.sleep(0.5)
+                    self._log("      scrcpy 已停止")
+                except Exception as e:
+                    self._log(f"      停止失败: {e}")
+            self.proc = None
+            self.hwnd = 0
+
+            self._log("[2/4] 清理端口转发...")
+            try:
+                run_hidden([str(ADB_EXE), "forward", "--remove-all"],
                            capture_output=True, text=True, timeout=10,
                            encoding="utf-8", errors="replace")
-            self._log("      已清理")
-        except Exception as e:
-            self._log(f"      跳过: {e}")
+                self._log("      已清理")
+            except Exception as e:
+                self._log(f"      跳过: {e}")
 
-        self._log("[3/4] 清理手机端文件...")
-        try:
-            run_hidden([str(ADB_EXE), "shell",
+            self._log("[3/4] 清理手机端文件...")
+            try:
+                run_hidden([str(ADB_EXE), "shell",
                             "rm -f /data/local/tmp/scrcpy-server* 2>/dev/null; echo ok"],
                            capture_output=True, text=True, timeout=10,
                            encoding="utf-8", errors="replace")
-            self._log("      已清理")
-        except Exception as e:
-            self._log(f"      跳过: {e}")
+                self._log("      已清理")
+            except Exception as e:
+                self._log(f"      跳过: {e}")
 
-        self._log("[4/4] 停止 adb 服务...")
-        try:
-            run_hidden([str(ADB_EXE), "kill-server"],
+            self._log("[4/4] 停止 adb 服务...")
+            try:
+                run_hidden([str(ADB_EXE), "kill-server"],
                            capture_output=True, text=True, timeout=10,
                            encoding="utf-8", errors="replace")
-            time.sleep(1.5)
-            self._log("      adb 服务已停止")
-        except Exception as e:
-            self._log(f"      跳过: {e}")
+                time.sleep(1.5)
+                self._log("      adb 服务已停止")
+            except Exception as e:
+                self._log(f"      跳过: {e}")
 
-        time.sleep(1)
-        try:
-            r = run_hidden(["tasklist", "/FI", "IMAGENAME eq adb.exe"],
+            # 复核：这次只查进程表，不碰 adb 客户端（否则又拉起来）
+            time.sleep(0.5)
+            still = False
+            try:
+                r = run_hidden(["tasklist", "/FI", "IMAGENAME eq adb.exe"],
                                capture_output=True, text=True, timeout=10,
                                encoding="utf-8", errors="replace")
-            if "adb.exe" in (r.stdout or "").lower():
-                self._log("adb 进程仍在，可能无法完全释放")
+                still = "adb.exe" in (r.stdout or "").lower()
+            except Exception:
+                pass
+
+            if still:
+                self._log("⚠️ adb 进程仍在，可能无法完全释放")
             else:
                 self._log("adb 进程已全部退出")
-        except Exception:
-            pass
 
-        self._update_scrcpy_buttons(False)
-        self.lbl_run.config(text="scrcpy: 已安全停止", foreground="darkgreen")
-        self._check_device()
+            self._log("=" * 40)
+            self._log("现在可以安全拔掉 USB 线了")
+        finally:
+            self.root.after(0, self._safe_stop_done)
 
-        self._log("=" * 40)
-        self._log("现在可以安全拔掉 USB 线了")
-
+    def _safe_stop_done(self):
+        """安全停止收尾（GUI 线程）。"""
+        self._busy = False
+        self._safe_stopped = True
+        self._device_ok = None
+        self._device_text = "已安全停止（点「刷新」重新连接）"
+        self._device_color = "gray"
+        self._sync_ui_state()
         try:
             messagebox.showinfo(
                 "安全停止完成",
-                "已停止 scrcpy 并释放 USB 接口。\n\n现在可以安全拔掉 USB 线。",
+                "已停止 scrcpy 并释放 USB 接口。\n\n现在可以安全拔掉 USB 线。\n"
+                "（需要再次连接时，点一下「刷新」）",
             )
         except Exception:
             pass
 
     def _stop(self):
+
         self.watch_stop.set()
         if self.proc and self.proc.poll() is None:
             try:
@@ -1164,8 +1440,9 @@ class Panel:
                 pass
         self.proc = None
         self.hwnd = 0
-        self._update_scrcpy_buttons(False)
-        self.lbl_run.config(text="scrcpy: 已停止", foreground="gray")
+        # 普通停止不算「安全停止」，adb 仍可用，启动按钮应立即可用
+        self._safe_stopped = False
+        self._sync_ui_state()
         self._log("已停止")
 
     def _show_window(self):
@@ -1209,8 +1486,8 @@ class Panel:
         return img
 
     def _tray_swipe_count(self) -> int:
-        job = self._swipe_job
-        return int(job.get("done", 0)) if job else 0
+        """累计完成次数。读独立字段，任务结束后也保留最后的计数。"""
+        return int(self._swipe_done)
 
     def _sync_tray_swipe(self):
         """把滑动状态同步到托盘图标、悬停文字和菜单项。
