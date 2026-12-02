@@ -193,6 +193,8 @@ DEFAULT_CONFIG = {
     "swipe_gesture_jitter_ms": 0,
     "swipe_count": "",
     "swipe_minutes": "",
+    # 固定滑动区域：归一化矩形 {"x1","y1","x2","y2"}，None = 不限制（全屏）
+    "swipe_region": None,
 }
 
 
@@ -709,6 +711,99 @@ class UISegmented(tk.Canvas):
         self._paint()
 
 
+# ============================================================ 滑动区域
+# 区域用归一化矩形存（0~1，相对屏幕宽高），换机/换分辨率都不会错位。
+# None 表示不限制，等同全屏滑动（保持原有行为）。
+
+def _region_of(cfg_region):
+    """把配置里的区域读成 4 元组 (x1,y1,x2,y2)，非法则返回 None。
+
+    手改配置可能写出越界或颠倒的值，这里统一纠正：
+    先夹到 0~1，再保证 x1<x2、y1<y2。
+    """
+    if not cfg_region:
+        return None
+    try:
+        x1 = float(cfg_region.get("x1"))
+        y1 = float(cfg_region.get("y1"))
+        x2 = float(cfg_region.get("x2"))
+        y2 = float(cfg_region.get("y2"))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    x1, x2 = sorted((min(1.0, max(0.0, x1)), min(1.0, max(0.0, x2))))
+    y1, y2 = sorted((min(1.0, max(0.0, y1)), min(1.0, max(0.0, y2))))
+    if x2 - x1 < 0.01 or y2 - y1 < 0.01:
+        return None
+    return x1, y1, x2, y2
+
+
+def clamp_to_region(frm, to, region, width, height):
+    """把起止点收进矩形区域。
+
+    优先**整体平移**（不改变滑动长度，只是挪位置），
+    只有矩形确实装不下时才等比缩短——缩短会削弱翻页能力，
+    所以是退路而不是首选。
+
+    返回 (frm, to, adjusted)，adjusted 表示是否改动过。
+    """
+    if not region:
+        return frm, to, False
+    x1n, y1n, x2n, y2n = region
+    rx1, rx2 = x1n * width, x2n * width
+    ry1, ry2 = y1n * height, y2n * height
+
+    def inside(p):
+        return rx1 <= p[0] <= rx2 and ry1 <= p[1] <= ry2
+
+    if inside(frm) and inside(to):
+        return frm, to, False
+
+    # ---- 1) 尝试整体平移 ----
+    # 需要的最小位移：让两点的 min/max 都落进矩形
+    minx = min(frm[0], to[0])
+    maxx = max(frm[0], to[0])
+    miny = min(frm[1], to[1])
+    maxy = max(frm[1], to[1])
+    span_x = maxx - minx
+    span_y = maxy - miny
+
+    if span_x <= (rx2 - rx1) and span_y <= (ry2 - ry1):
+        # 能装下，算平移量
+        dx = 0.0
+        if minx < rx1:
+            dx = rx1 - minx
+        elif maxx > rx2:
+            dx = rx2 - maxx
+        dy = 0.0
+        if miny < ry1:
+            dy = ry1 - miny
+        elif maxy > ry2:
+            dy = ry2 - maxy
+        nf = (frm[0] + dx, frm[1] + dy)
+        nt = (to[0] + dx, to[1] + dy)
+        return nf, nt, True
+
+    # ---- 2) 装不下，等比缩短 ----
+    cx = (rx1 + rx2) / 2.0
+    cy = (ry1 + ry2) / 2.0
+    fx, fy = frm[0] - cx, frm[1] - cy
+    tx, ty = to[0] - cx, to[1] - cy
+    # 找最大允许的缩放比例 k
+    k = 1.0
+    for vx in (fx, tx):
+        room = (rx2 - rx1) / 2.0
+        if abs(vx) > 1e-9 and room / abs(vx) < k:
+            k = room / abs(vx)
+    for vy in (fy, ty):
+        room = (ry2 - ry1) / 2.0
+        if abs(vy) > 1e-9 and room / abs(vy) < k:
+            k = room / abs(vy)
+    k = max(0.05, min(1.0, k))
+    nf = (cx + fx * k, cy + fy * k)
+    nt = (cx + tx * k, cy + ty * k)
+    return nf, nt, True
+
+
 # ============================================================ GUI
 class ScrollFrame(ttk.Frame):
     """可垂直滚动的容器。
@@ -804,43 +899,81 @@ class Panel:
 
     # ---------------------------------------------------------- 构建界面
     def _build(self):
-        """构建界面（macOS 浅色风格）。
+        """构建界面（macOS 浅色风格，三页布局）。
 
-        5 张圆角卡片：设备 / 显示 / 选项 / 操作 / 日志。
-        参数区与日志区之间用可拖拽的分割条隔开，日志能拉大。
+        为什么要分页：参数区内容原本需要 1270px，而可见区只有 ~760px，
+        结果「启动/停止/安全停止」全被滚到可见区外（实测 y=1032，可见区止于 891），
+        用户点击时命中的是别的控件。分页后每页都不超过可见高度，按钮永远可见。
+
+        页面：连接（设备+操作）/ 画面（显示+选项）/ 滑动（滑动参数+区域画布）
+        日志固定在底部，与分页区之间可拖拽。
         """
         root = self.root
         root.configure(bg=UI_BG)
 
         # ---------- 标题栏 ----------
         hdr = tk.Frame(root, bg=UI_BG)
-        hdr.pack(fill="x", padx=16, pady=(14, 8))
+        hdr.pack(fill="x", padx=16, pady=(12, 6))
         tk.Label(hdr, text="scrcpy 控制面板", bg=UI_BG, fg=UI_FG,
                  font=(UI_FONT, 15, "bold")).pack(side="left")
 
-        # 上下分割：上面参数，下面日志
+        # 上下分割：上面分页区，下面日志
         self.panes = tk.PanedWindow(root, orient="vertical", bg=UI_BG,
-                                    sashwidth=8, sashrelief="flat",
-                                    borderwidth=0)
-        # 用户拖动分割条后记住位置
+                                    sashwidth=8, sashrelief="flat", borderwidth=0)
+        self.panes.pack(fill="both", expand=True)
         self.panes.bind("<ButtonRelease-1>", lambda _e: self._save_split())
-        self.panes.pack(fill="both", expand=True, padx=0, pady=0)
 
         top = tk.Frame(self.panes, bg=UI_BG)
         bot = tk.Frame(self.panes, bg=UI_BG)
         self.panes.add(top, minsize=150, stretch="always")
         self.panes.add(bot, minsize=100, stretch="always")
 
-        # 参数区放滚动容器里：内容比可见区高时能滚
-        self.param_scroll = ScrollFrame(top)
-        self.param_scroll.pack(fill="both", expand=True)
-        body = self.param_scroll.inner
-        body.configure(bg=UI_BG)
+        # ---------- 三页 ----------
+        self.nb = ttk.Notebook(top)
+        self.nb.pack(fill="both", expand=True, padx=12, pady=(0, 6))
 
-        PK = {"padx": 12, "pady": (0, 10)}
+        self.page_conn = tk.Frame(self.nb, bg=UI_BG)
+        self.page_view = tk.Frame(self.nb, bg=UI_BG)
+        self.page_swipe = tk.Frame(self.nb, bg=UI_BG)
+        self.nb.add(self.page_conn, text="  连接  ")
+        self.nb.add(self.page_view, text="  画面  ")
+        self.nb.add(self.page_swipe, text="  滑动  ")
 
-        # ---------- 设备卡片 ----------
-        c_dev = UICard(body, "设备")
+        self._build_conn_page(self.page_conn)
+        self._build_view_page(self.page_view)
+        self._build_swipe_page(self.page_swipe)
+
+        # ---------- 日志区（固定底部）----------
+        log_card = UICard(bot, None, stretch=True)
+        log_card.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        log_card._frozen = True
+
+        lhdr = tk.Frame(log_card.body, bg=UI_CARD)
+        lhdr.pack(fill="x", pady=(0, 6))
+        tk.Label(lhdr, text="日志", bg=UI_CARD, fg=UI_FG2,
+                 font=(UI_FONT, 8)).pack(side="left")
+        UIButton(lhdr, "清空", "secondary", width=54, height=24,
+                 cmd=self._clear_log, bg=UI_CARD).pack(side="right")
+
+        self.txt_log = tk.Text(log_card.body, height=6, bg="#fbfbfd", fg="#3a3a3c",
+                               relief="flat", borderwidth=0, highlightthickness=1,
+                               highlightbackground="#eef0f4", font=("Consolas", 9),
+                               padx=8, pady=6, insertbackground=UI_FG)
+        self.txt_log.pack(fill="both", expand=True)
+        self.txt_log.configure(state="disabled")
+
+        # 初始分割位置
+        pos = self.cfg.get("split_pos")
+        if not (isinstance(pos, int) and pos > 200):
+            pos = None
+        self.root.after(120, lambda p=pos: self._init_split(p))
+
+    # ---------------------------------------------------------- 连接页
+    def _build_conn_page(self, page):
+        """设备状态 + 操作按钮。放在第一页，打开就能看到。"""
+        PK = {"padx": 4, "pady": (0, 10)}
+
+        c_dev = UICard(page, "设备")
         c_dev.pack(fill="x", **PK)
 
         r = tk.Frame(c_dev.body, bg=UI_CARD)
@@ -849,7 +982,7 @@ class Panel:
                  font=(UI_FONT, 10)).pack(side="left")
         self.var_device = tk.StringVar(value="自动")
         self.cmb_device = ttk.Combobox(r, textvariable=self.var_device,
-                                       state="readonly", width=22)
+                                       state="readonly", width=20)
         self.cmb_device.pack(side="left", fill="x", expand=True, padx=(10, 8))
         self.btn_refresh = UIButton(r, "刷新", "secondary", width=62,
                                     cmd=self._refresh_devices, bg=UI_CARD,
@@ -865,8 +998,40 @@ class Panel:
                                 fg=UI_FG2, font=(UI_FONT, 9), anchor="w")
         self.lbl_run.pack(fill="x")
 
-        # ---------- 显示卡片 ----------
-        c_disp = UICard(body, "显示")
+        # 操作卡片
+        c_act = UICard(page, "操作")
+        c_act.pack(fill="x", **PK)
+
+        arow = tk.Frame(c_act.body, bg=UI_CARD)
+        arow.pack(fill="x")
+        self.btn_start = UIButton(arow, "启动 scrcpy", "primary", width=140,
+                                  cmd=self._start, bg=UI_CARD)
+        self.btn_start.pack(side="left")
+        self.btn_stop = UIButton(arow, "停止", "secondary", width=74,
+                                 cmd=self._stop, bg=UI_CARD)
+        self.btn_stop.pack(side="left", padx=8)
+        self.btn_safe = UIButton(arow, "安全停止", "danger", width=94,
+                                 cmd=self._safe_stop, bg=UI_CARD)
+        self.btn_safe.pack(side="left")
+
+        brow = tk.Frame(c_act.body, bg=UI_CARD)
+        brow.pack(fill="x", pady=(8, 0))
+        self.btn_devlist = UIButton(brow, "设备列表", "secondary", width=80,
+                                    cmd=self._list_devices, bg=UI_CARD, height=28)
+        self.btn_devlist.pack(side="left")
+
+        hint = tk.Label(c_act.body,
+                        text="启动后可在「画面」页调参数，「滑动」页设循环滑动与固定区域",
+                        bg=UI_CARD, fg=UI_FG2, font=(UI_FONT, 8), anchor="w",
+                        wraplength=400, justify="left")
+        hint.pack(fill="x", pady=(10, 0))
+
+    # ---------------------------------------------------------- 画面页
+    def _build_view_page(self, page):
+        """显示参数 + 选项开关。"""
+        PK = {"padx": 4, "pady": (0, 10)}
+
+        c_disp = UICard(page, "显示")
         c_disp.pack(fill="x", **PK)
 
         self.var_size = tk.IntVar(value=self.cfg["max_size"])
@@ -889,13 +1054,12 @@ class Panel:
         prow = tk.Frame(c_disp.body, bg=UI_CARD)
         prow.pack(fill="x", pady=(6, 0))
         for pct in (100, 85, 70, 50, 30):
-            UIButton(prow, f"{pct}%", "secondary", width=54,
+            UIButton(prow, f"{pct}%", "secondary", width=52,
                      cmd=lambda p=pct: self._set_opacity(p),
                      bg=UI_CARD, height=26).pack(side="left", padx=(0, 6))
 
         tk.Frame(c_disp.body, bg=UI_BORDER, height=1).pack(fill="x", pady=10)
 
-        # 窗口位置与标题合并进这里
         posr = tk.Frame(c_disp.body, bg=UI_CARD)
         posr.pack(fill="x", pady=(0, 6))
         tk.Label(posr, text="窗口位置", bg=UI_CARD, fg=UI_FG,
@@ -903,33 +1067,23 @@ class Panel:
         tk.Label(posr, text="X", bg=UI_CARD, fg=UI_FG2,
                  font=(UI_FONT, 9)).pack(side="left", padx=(4, 2))
         self.var_x = tk.StringVar(value=str(self.cfg["window_x"]))
-        e1 = tk.Entry(posr, textvariable=self.var_x, width=5, relief="flat",
-                      bg=UI_FILL, fg=UI_FG, insertbackground=UI_FG,
-                      font=(UI_FONT, 9), highlightthickness=1,
-                      highlightbackground=UI_BORDER)
-        e1.pack(side="left", ipady=3)
+        self._entry(posr, self.var_x, 5).pack(side="left", ipady=3)
         tk.Label(posr, text="Y", bg=UI_CARD, fg=UI_FG2,
                  font=(UI_FONT, 9)).pack(side="left", padx=(8, 2))
         self.var_y = tk.StringVar(value=str(self.cfg["window_y"]))
-        e2 = tk.Entry(posr, textvariable=self.var_y, width=5, relief="flat",
-                      bg=UI_FILL, fg=UI_FG, insertbackground=UI_FG,
-                      font=(UI_FONT, 9), highlightthickness=1,
-                      highlightbackground=UI_BORDER)
-        e2.pack(side="left", ipady=3)
+        self._entry(posr, self.var_y, 5).pack(side="left", ipady=3)
 
         titr = tk.Frame(c_disp.body, bg=UI_CARD)
         titr.pack(fill="x")
         tk.Label(titr, text="窗口标题", bg=UI_CARD, fg=UI_FG,
                  font=(UI_FONT, 10), width=8, anchor="w").pack(side="left")
         self.var_title = tk.StringVar(value=self.cfg["window_title"])
-        e3 = tk.Entry(titr, textvariable=self.var_title, relief="flat",
-                      bg=UI_FILL, fg=UI_FG, insertbackground=UI_FG,
-                      font=(UI_FONT, 9), highlightthickness=1,
-                      highlightbackground=UI_BORDER)
-        e3.pack(side="left", fill="x", expand=True, ipady=3)
+        self._entry(titr, self.var_title, 20).pack(side="left", fill="x",
+                                                   expand=True, ipady=3)
+        self.var_title.trace_add("write", lambda *_: self._on_restart_needed())
 
-        # ---------- 选项卡片 ----------
-        c_opt = UICard(body, "选项")
+        # 选项卡片
+        c_opt = UICard(page, "选项")
         c_opt.pack(fill="x", **PK)
 
         self.var_top = tk.BooleanVar(value=self.cfg["always_on_top"])
@@ -940,20 +1094,35 @@ class Panel:
         self.var_nocontrol = tk.BooleanVar(value=self.cfg["no_control"])
         self.var_touches = tk.BooleanVar(value=self.cfg["show_touches"])
 
-        self.sw_top = self._switch_row(c_opt.body, "窗口置顶", self.var_top)
-        self.sw_borderless = self._switch_row(c_opt.body, "无边框", self.var_borderless)
-        self.sw_screenoff = self._switch_row(c_opt.body, "手机息屏(省电)", self.var_screenoff)
-        self.sw_stayawake = self._switch_row(c_opt.body, "保持唤醒", self.var_stayawake)
-        self.sw_noaudio = self._switch_row(c_opt.body, "不传音频", self.var_noaudio)
-        self.sw_nocontrol = self._switch_row(c_opt.body, "只看不控", self.var_nocontrol)
-        self.sw_touches = self._switch_row(c_opt.body, "显示触摸点", self.var_touches)
+        grid = tk.Frame(c_opt.body, bg=UI_CARD)
+        grid.pack(fill="x")
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+
+        def add_switch(row, col, label, var):
+            cell = tk.Frame(grid, bg=UI_CARD)
+            cell.grid(row=row, column=col, sticky="ew", pady=3, padx=(0, 8))
+            tk.Label(cell, text=label, bg=UI_CARD, fg=UI_FG,
+                     font=(UI_FONT, 10), anchor="w").pack(side="left")
+            sw = UISwitch(cell, on=bool(var.get()), bg=UI_CARD)
+            sw._cmd = (lambda s=sw, v=var: v.set(s.get()))
+            sw.pack(side="right")
+            var.trace_add("write", lambda *_: sw.set(bool(var.get())))
+            return sw
+
+        self.sw_top = add_switch(0, 0, "窗口置顶", self.var_top)
+        self.sw_borderless = add_switch(0, 1, "无边框", self.var_borderless)
+        self.sw_screenoff = add_switch(1, 0, "手机息屏", self.var_screenoff)
+        self.sw_stayawake = add_switch(1, 1, "保持唤醒", self.var_stayawake)
+        self.sw_noaudio = add_switch(2, 0, "不传音频", self.var_noaudio)
+        self.sw_nocontrol = add_switch(2, 1, "只看不控", self.var_nocontrol)
+        self.sw_touches = add_switch(3, 0, "显示触摸点", self.var_touches)
 
         self.var_tray = tk.BooleanVar(value=self.cfg.get("minimize_to_tray", True))
-        self.sw_tray = self._switch_row(c_opt.body, "关闭时缩到托盘", self.var_tray)
+        self.sw_tray = add_switch(3, 1, "缩到托盘", self.var_tray)
         if not HAS_TRAY:
             self.sw_tray.config(state="disabled")
 
-        # 需要重启才生效的选项
         for var in (self.var_top, self.var_borderless, self.var_screenoff,
                     self.var_stayawake, self.var_noaudio, self.var_nocontrol,
                     self.var_touches):
@@ -961,43 +1130,31 @@ class Panel:
 
         self.var_autorestart = tk.BooleanVar(value=self.cfg.get("auto_restart", True))
         tk.Frame(c_opt.body, bg=UI_BORDER, height=1).pack(fill="x", pady=8)
-        self.sw_autorestart = self._switch_row(c_opt.body, "改动后自动重启",
-                                               self.var_autorestart)
+        ar = tk.Frame(c_opt.body, bg=UI_CARD)
+        ar.pack(fill="x")
+        tk.Label(ar, text="改动后自动重启", bg=UI_CARD, fg=UI_FG,
+                 font=(UI_FONT, 10)).pack(side="left")
+        self.sw_autorestart = UISwitch(ar, on=bool(self.var_autorestart.get()),
+                                       bg=UI_CARD)
+        self.sw_autorestart._cmd = lambda: self.var_autorestart.set(
+            self.sw_autorestart.get())
+        self.sw_autorestart.pack(side="right")
+        self.var_autorestart.trace_add(
+            "write", lambda *_: self.sw_autorestart.set(
+                bool(self.var_autorestart.get())))
 
-        # 显示参数变化也要重启
-        for sl in (self.sl_size, self.sl_fps, self.sl_br):
-            pass   # 通过 _on_* 回调已触发 _on_restart_needed
+    # ---------------------------------------------------------- 滑动页
+    def _build_swipe_page(self, page):
+        """循环滑动参数 + 固定区域画布。"""
+        PK = {"padx": 4, "pady": (0, 8)}
 
-        # ---------- 操作卡片 ----------
-        c_act = UICard(body, "操作")
-        c_act.pack(fill="x", **PK)
-
-        arow = tk.Frame(c_act.body, bg=UI_CARD)
-        arow.pack(fill="x")
-        self.btn_start = UIButton(arow, "启动 scrcpy", "primary", width=140,
-                                  cmd=self._start, bg=UI_CARD)
-        self.btn_start.pack(side="left")
-        self.btn_stop = UIButton(arow, "停止", "secondary", width=74,
-                                 cmd=self._stop, bg=UI_CARD)
-        self.btn_stop.pack(side="left", padx=8)
-        self.btn_safe = UIButton(arow, "安全停止", "danger", width=94,
-                                 cmd=self._safe_stop, bg=UI_CARD)
-        self.btn_safe.pack(side="left")
-
-        brow = tk.Frame(c_act.body, bg=UI_CARD)
-        brow.pack(fill="x", pady=(8, 0))
-        self.btn_devlist = UIButton(brow, "设备列表", "secondary", width=80,
-                                    cmd=self._list_devices, bg=UI_CARD, height=28)
-        self.btn_devlist.pack(side="left")
-
-        # ---------- 循环滑动卡片 ----------
-        c_sw = UICard(body, "循环滑动")
+        c_sw = UICard(page, "循环滑动")
         c_sw.pack(fill="x", **PK)
 
         srow = tk.Frame(c_sw.body, bg=UI_CARD)
         srow.pack(fill="x", pady=(0, 8))
         tk.Label(srow, text="方向", bg=UI_CARD, fg=UI_FG,
-                 font=(UI_FONT, 10), width=8, anchor="w").pack(side="left")
+                 font=(UI_FONT, 10), width=7, anchor="w").pack(side="left")
         self.var_swipe_dir = tk.StringVar(value=self.cfg.get("swipe_direction", "up"))
         self.seg_dir = UISegmented(
             srow,
@@ -1005,9 +1162,8 @@ class Panel:
             value=self.var_swipe_dir.get(),
             cmd=lambda v: self.var_swipe_dir.set(v), bg=UI_CARD)
         self.seg_dir.pack(side="left", fill="x", expand=True)
-        # 用分段控件驱动 StringVar
-        self.var_swipe_dir.trace_add("write", lambda *_: self.seg_dir.set(
-            self.var_swipe_dir.get()))
+        self.var_swipe_dir.trace_add(
+            "write", lambda *_: self.seg_dir.set(self.var_swipe_dir.get()))
 
         self.var_swipe_pct = tk.IntVar(value=self.cfg.get("swipe_percent", 60))
         self.scale_swipe_pct = self._slider_row(
@@ -1017,58 +1173,59 @@ class Panel:
         irow = tk.Frame(c_sw.body, bg=UI_CARD)
         irow.pack(fill="x", pady=4)
         tk.Label(irow, text="间隔(秒)", bg=UI_CARD, fg=UI_FG,
-                 font=(UI_FONT, 10), width=8, anchor="w").pack(side="left")
-        self.var_swipe_interval = tk.StringVar(value=str(self.cfg.get("swipe_interval", 30)))
+                 font=(UI_FONT, 10), width=7, anchor="w").pack(side="left")
+        self.var_swipe_interval = tk.StringVar(
+            value=str(self.cfg.get("swipe_interval", 30)))
         self.spn_swipe_interval = self._spin(irow, self.var_swipe_interval, 1, 3600, 5)
         self.spn_swipe_interval.pack(side="left", padx=(0, 14))
         tk.Label(irow, text="抖动(ms)", bg=UI_CARD, fg=UI_FG,
                  font=(UI_FONT, 10)).pack(side="left")
-        self.var_swipe_jitter = tk.StringVar(value=str(self.cfg.get("swipe_jitter_ms", 0)))
+        self.var_swipe_jitter = tk.StringVar(
+            value=str(self.cfg.get("swipe_jitter_ms", 0)))
         self.spn_swipe_jitter = self._spin(irow, self.var_swipe_jitter, 0, 10000, 7)
         self.spn_swipe_jitter.pack(side="left", padx=(6, 0))
 
         jrow = tk.Frame(c_sw.body, bg=UI_CARD)
         jrow.pack(fill="x", pady=4)
         tk.Label(jrow, text="起点偏移", bg=UI_CARD, fg=UI_FG,
-                 font=(UI_FONT, 10), width=8, anchor="w").pack(side="left")
+                 font=(UI_FONT, 10), width=7, anchor="w").pack(side="left")
         self.var_swipe_pos_jitter = tk.StringVar(
             value=str(self.cfg.get("swipe_pos_jitter", 0)))
-        self.spn_swipe_pos_jitter = self._spin(jrow, self.var_swipe_pos_jitter, 0, 400, 5)
+        self.spn_swipe_pos_jitter = self._spin(jrow, self.var_swipe_pos_jitter, 0, 400, 4)
         self.spn_swipe_pos_jitter.pack(side="left", padx=(0, 4))
         tk.Label(jrow, text="px", bg=UI_CARD, fg=UI_FG2,
-                 font=(UI_FONT, 9)).pack(side="left", padx=(0, 14))
+                 font=(UI_FONT, 9)).pack(side="left", padx=(0, 12))
         tk.Label(jrow, text="手势时长", bg=UI_CARD, fg=UI_FG,
                  font=(UI_FONT, 10)).pack(side="left")
-        self.var_swipe_gesture = tk.StringVar(value=str(self.cfg.get("swipe_gesture_ms", 300)))
-        self.spn_swipe_gesture = self._spin(jrow, self.var_swipe_gesture, 50, 2000, 5)
+        self.var_swipe_gesture = tk.StringVar(
+            value=str(self.cfg.get("swipe_gesture_ms", 300)))
+        self.spn_swipe_gesture = self._spin(jrow, self.var_swipe_gesture, 50, 2000, 4)
         self.spn_swipe_gesture.pack(side="left", padx=(6, 4))
-        tk.Label(jrow, text="ms", bg=UI_CARD, fg=UI_FG2,
-                 font=(UI_FONT, 9)).pack(side="left", padx=(0, 8))
-        tk.Label(jrow, text="±", bg=UI_CARD, fg=UI_FG2,
-                 font=(UI_FONT, 9)).pack(side="left")
+        tk.Label(jrow, text="ms ±", bg=UI_CARD, fg=UI_FG2,
+                 font=(UI_FONT, 9)).pack(side="left", padx=(0, 4))
         self.var_swipe_gesture_jitter = tk.StringVar(
             value=str(self.cfg.get("swipe_gesture_jitter_ms", 0)))
         self.spn_swipe_gesture_jitter = self._spin(
             jrow, self.var_swipe_gesture_jitter, 0, 500, 4)
-        self.spn_swipe_gesture_jitter.pack(side="left", padx=(6, 0))
+        self.spn_swipe_gesture_jitter.pack(side="left")
 
         crow = tk.Frame(c_sw.body, bg=UI_CARD)
         crow.pack(fill="x", pady=4)
         tk.Label(crow, text="次数", bg=UI_CARD, fg=UI_FG,
-                 font=(UI_FONT, 10), width=8, anchor="w").pack(side="left")
+                 font=(UI_FONT, 10), width=7, anchor="w").pack(side="left")
         self.var_swipe_count = tk.StringVar(value=str(self.cfg.get("swipe_count", "")))
-        self.ent_swipe_count = self._entry(crow, self.var_swipe_count, 5)
+        self.ent_swipe_count = self._entry(crow, self.var_swipe_count, 4)
         self.ent_swipe_count.pack(side="left", padx=(0, 12))
         tk.Label(crow, text="时长(分钟)", bg=UI_CARD, fg=UI_FG,
                  font=(UI_FONT, 10)).pack(side="left")
         self.var_swipe_minutes = tk.StringVar(value=str(self.cfg.get("swipe_minutes", "")))
-        self.ent_swipe_minutes = self._entry(crow, self.var_swipe_minutes, 5)
+        self.ent_swipe_minutes = self._entry(crow, self.var_swipe_minutes, 4)
         self.ent_swipe_minutes.pack(side="left", padx=(6, 6))
         tk.Label(crow, text="留空=不限", bg=UI_CARD, fg=UI_FG2,
                  font=(UI_FONT, 8)).pack(side="left")
 
         swrow = tk.Frame(c_sw.body, bg=UI_CARD)
-        swrow.pack(fill="x", pady=(10, 0))
+        swrow.pack(fill="x", pady=(8, 0))
         self.btn_swipe_start = UIButton(swrow, "开始滑动", "primary", width=130,
                                         cmd=self._swipe_start, bg=UI_CARD)
         self.btn_swipe_start.pack(side="left")
@@ -1077,41 +1234,42 @@ class Panel:
         self.btn_swipe_stop.pack(side="left", padx=8)
         self.lbl_swipe = tk.Label(swrow, text="未运行", bg=UI_CARD, fg=UI_FG2,
                                   font=(UI_FONT, 9))
-        self.lbl_swipe.pack(side="left", padx=8)
+        self.lbl_swipe.pack(side="left", padx=6)
 
-        # ---------- 日志卡片（下半区）----------
-        log_card = UICard(bot, None, stretch=True)
-        log_card.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-        log_card._frozen = True      # 日志卡高度由 panes 控制，不跟内容走
+        # 固定区域
+        c_reg = UICard(page, "固定滑动区域")
+        c_reg.pack(fill="both", expand=True, **PK)
 
-        lhdr = tk.Frame(log_card.body, bg=UI_CARD)
-        lhdr.pack(fill="x", pady=(0, 6))
-        tk.Label(lhdr, text="日志", bg=UI_CARD, fg=UI_FG2,
-                 font=(UI_FONT, 8)).pack(side="left")
-        UIButton(lhdr, "清空", "secondary", width=54, height=24,
-                 cmd=self._clear_log, bg=UI_CARD).pack(side="right")
+        rhdr = tk.Frame(c_reg.body, bg=UI_CARD)
+        rhdr.pack(fill="x")
+        self.lbl_region = tk.Label(rhdr, text="", bg=UI_CARD, fg=UI_FG2,
+                                   font=(UI_FONT, 9), anchor="w")
+        self.lbl_region.pack(side="left")
+        UIButton(rhdr, "清除限制", "secondary", width=76, height=24,
+                 cmd=self._region_clear, bg=UI_CARD).pack(side="right")
 
-        self.txt_log = tk.Text(log_card.body, height=8, bg="#fbfbfd", fg="#3a3a3c",
-                               relief="flat", borderwidth=0, highlightthickness=1,
-                               highlightbackground="#efeff4", font=("Consolas", 9),
-                               padx=8, pady=6, insertbackground=UI_FG)
-        self.txt_log.pack(fill="both", expand=True)
-        self.txt_log.configure(state="disabled")
-
-        # 初始分割：参数区占大头，日志留 ~260px。用户拖过就记住位置。
-        pos = self.cfg.get("split_pos")
-        if not (isinstance(pos, int) and pos > 200):
-            pos = None
-        self.root.after(120, lambda p=pos: self._init_split(p))
+        box = tk.Frame(c_reg.body, bg=UI_CARD)
+        box.pack(fill="both", expand=True, pady=(6, 0))
+        self.region_canvas = tk.Canvas(box, bg="#fbfbfd", height=300,
+                                       highlightthickness=1,
+                                       highlightbackground=UI_BORDER)
+        self.region_canvas.pack(fill="both", expand=True)
+        self.region_canvas.bind("<Configure>", lambda _e: self._region_redraw())
+        self.region_canvas.bind("<ButtonPress-1>", self._region_press)
+        self.region_canvas.bind("<B1-Motion>", self._region_drag)
+        self.region_canvas.bind("<ButtonRelease-1>", self._region_release)
+        self._region_drag_start = None
+        self._region_drag_now = None
+        self.root.after(200, self._region_redraw)
 
     # ---------------------------------------------------------- 构建辅助
     def _slider_row(self, parent, label, lo, hi, val, cb, suffix=""):
         """一行：标签 + 滑块 + 数值。返回滑块控件。"""
         r = tk.Frame(parent, bg=UI_CARD)
-        r.pack(fill="x", pady=4)
+        r.pack(fill="x", pady=3)
         tk.Label(r, text=label, bg=UI_CARD, fg=UI_FG, font=(UI_FONT, 10),
-                 width=8, anchor="w").pack(side="left")
-        cv = UISlider(r, from_=lo, to=hi, value=val, bg=UI_CARD, width=150,
+                 width=7, anchor="w").pack(side="left")
+        cv = UISlider(r, from_=lo, to=hi, value=val, bg=UI_CARD, width=140,
                       cmd=lambda v: cb(v))
         cv.pack(side="left", fill="x", expand=True, padx=(4, 10))
         lbl = tk.Label(r, text=f"{val}{suffix}", bg=UI_CARD, fg=UI_FG2,
@@ -1127,13 +1285,9 @@ class Panel:
         r.pack(fill="x", pady=3)
         tk.Label(r, text=label, bg=UI_CARD, fg=UI_FG, font=(UI_FONT, 10),
                  anchor="w").pack(side="left")
-
-        def on_toggle():
-            var.set(sw.get())
-
-        sw = UISwitch(r, on=bool(var.get()), cmd=on_toggle, bg=UI_CARD)
+        sw = UISwitch(r, on=bool(var.get()), bg=UI_CARD)
+        sw._cmd = (lambda s=sw, v=var: v.set(s.get()))
         sw.pack(side="right")
-        # var 被外部修改时同步开关
         var.trace_add("write", lambda *_: sw.set(bool(var.get())))
         return sw
 
@@ -1155,9 +1309,9 @@ class Panel:
                 self.root.after(120, lambda: self._init_split(pos))
                 return
             if pos is None:
-                # 默认参数区占 ~72%，日志留 ~260px；两者都保证最小值
-                pos = max(300, min(int(total * 0.72), total - 240))
-            self.panes.sash_place(0, 0, min(pos, total - 140))
+                # 分页区占大头（约 78%），日志留 ~230px
+                pos = max(320, min(int(total * 0.78), total - 200))
+            self.panes.sash_place(0, 0, min(pos, total - 130))
             self._save_split()
         except Exception:
             pass
@@ -1174,6 +1328,114 @@ class Panel:
         self.txt_log.configure(state="normal")
         self.txt_log.delete("1.0", "end")
         self.txt_log.configure(state="disabled")
+
+    # ---------------------------------------------------------- 区域画布
+    def _phone_size(self):
+        """缓存手机分辨率，画布按它等比画外框。"""
+        if getattr(self, "_screen_size", None):
+            return self._screen_size
+        serial = self._selected_serial()
+        try:
+            r = run_hidden([str(ADB_EXE), *(('-s', serial) if serial else ()),
+                            'shell', 'wm', 'size'],
+                           capture_output=True, text=True, timeout=10,
+                           encoding='utf-8', errors='replace')
+            mm = re.search(r'(\d+)\s*x\s*(\d+)', r.stdout or '')
+            self._screen_size = ((int(mm.group(1)), int(mm.group(2)))
+                                 if mm else (1080, 2400))
+        except Exception:
+            self._screen_size = (1080, 2400)
+        return self._screen_size
+
+    def _region_pad_box(self):
+        """画布里给手机外框留的区域（等比居中）。"""
+        c = self.region_canvas
+        cw = max(1, c.winfo_width())
+        ch = max(1, c.winfo_height())
+        sw, sh = self._phone_size()
+        m = 8
+        avail_w, avail_h = max(1, cw - m * 2), max(1, ch - m * 2)
+        scale = min(avail_w / sw, avail_h / sh)
+        w, h = int(sw * scale), int(sh * scale)
+        return (cw - w) // 2, (ch - h) // 2, w, h
+
+    def _region_redraw(self):
+        c = getattr(self, "region_canvas", None)
+        if c is None:
+            return
+        c.delete("all")
+        x, y, w, h = self._region_pad_box()
+        c.create_rectangle(x, y, x + w, y + h, fill="#ffffff",
+                           outline=UI_BORDER, width=1)
+
+        reg = _region_of(self.cfg.get("swipe_region"))
+        if reg:
+            x1, y1 = x + reg[0] * w, y + reg[1] * h
+            x2, y2 = x + reg[2] * w, y + reg[3] * h
+            shade = "#eef0f4"
+            c.create_rectangle(x, y, x + w, y1, fill=shade, outline="")
+            c.create_rectangle(x, y2, x + w, y + h, fill=shade, outline="")
+            c.create_rectangle(x, y1, x1, y2, fill=shade, outline="")
+            c.create_rectangle(x2, y1, x + w, y2, fill=shade, outline="")
+            c.create_rectangle(x1, y1, x2, y2, fill="#e8f5ec",
+                               outline=UI_GREEN, width=2)
+            self.lbl_region.config(
+                text="区域：x %.0f%%~%.0f%%，y %.0f%%~%.0f%%" % (
+                    reg[0] * 100, reg[2] * 100, reg[1] * 100, reg[3] * 100),
+                fg="#1a7f37")
+        else:
+            c.create_text(x + w // 2, y + h // 2,
+                          text="未设置限制\n在此拖动鼠标划出矩形",
+                          fill=UI_FG2, font=(UI_FONT, 9), justify="center")
+            self.lbl_region.config(text="未设置（全屏滑动）", fg=UI_FG2)
+
+        if self._region_drag_start and self._region_drag_now:
+            ax, ay = self._region_drag_start
+            bx, by = self._region_drag_now
+            c.create_rectangle(ax, ay, bx, by, outline=UI_BLUE, width=2,
+                               dash=(4, 3))
+
+    def _canvas_norm(self, cx, cy):
+        x, y, w, h = self._region_pad_box()
+        nx = (cx - x) / max(1, w)
+        ny = (cy - y) / max(1, h)
+        return min(1.0, max(0.0, nx)), min(1.0, max(0.0, ny))
+
+    def _region_press(self, e):
+        self._region_drag_start = (e.x, e.y)
+        self._region_drag_now = (e.x, e.y)
+
+    def _region_drag(self, e):
+        if self._region_drag_start:
+            self._region_drag_now = (e.x, e.y)
+            self._region_redraw()
+
+    def _region_release(self, e):
+        start = self._region_drag_start
+        self._region_drag_start = None
+        self._region_drag_now = None
+        if not start:
+            return
+        ax, ay = self._canvas_norm(*start)
+        bx, by = self._canvas_norm(e.x, e.y)
+        x1, x2 = sorted((ax, bx))
+        y1, y2 = sorted((ay, by))
+        if x2 - x1 < 0.05 or y2 - y1 < 0.05:
+            self._log("区域太小（宽或高不足 5%），未采纳，请重新拖")
+            self._region_redraw()
+            return
+        self.cfg["swipe_region"] = {"x1": round(x1, 4), "y1": round(y1, 4),
+                                    "x2": round(x2, 4), "y2": round(y2, 4)}
+        save_config(self.cfg)
+        self._log("固定区域已设置：x %.0f%%~%.0f%%，y %.0f%%~%.0f%%" % (
+            x1 * 100, x2 * 100, y1 * 100, y2 * 100))
+        self._region_redraw()
+
+    def _region_clear(self):
+        self.cfg["swipe_region"] = None
+        save_config(self.cfg)
+        self._log("固定区域已清除，恢复全屏滑动")
+        self._region_redraw()
 
     # ---------------------------------------------------------- 回调
     def _on_size(self, v=None):
@@ -1395,6 +1657,7 @@ class Panel:
             "gesture_ms": gesture_ms,
             "gesture_jitter_ms": gesture_jitter_ms,
             "screen": (width, height),
+            "region": _region_of(self.cfg.get("swipe_region")),
             "done": 0,
             "started": time.time(),
         }
@@ -1413,6 +1676,11 @@ class Panel:
         if deadline is not None:
             limit.append(f"{minutes_text} 分钟")
         self._log(f"  上限：{'或'.join(limit) if limit else '不限（手动停）'}")
+        reg = _region_of(self.cfg.get("swipe_region"))
+        if reg:
+            self._log(f"  固定区域：x {reg[0]:.0%}~{reg[2]:.0%}，y {reg[1]:.0%}~{reg[3]:.0%}")
+        else:
+            self._log("  固定区域：未设置（全屏）")
         self.lbl_swipe.config(text="运行中...", foreground="darkgreen")
         self._sync_tray_swipe()
 
@@ -1473,6 +1741,14 @@ class Panel:
         frm, to, gesture = self._jittered_swipe(
             job["frm"], job["to"], job["pos_jitter"],
             job["gesture_ms"], job["gesture_jitter_ms"], job["screen"])
+        # 若设了固定区域，把起止点收进去（优先平移，装不下才缩短）
+        if job.get("region"):
+            frm, to, moved = clamp_to_region(
+                frm, to, job["region"], job["screen"][0], job["screen"][1])
+            if moved and not job.get("_region_warned"):
+                job["_region_warned"] = True
+                self.root.after(0, lambda: self._log(
+                    "  已按固定区域调整起止点"))
         try:
             r = run_hidden(
                 [*adb_cmd, 'shell', 'input', 'swipe',
