@@ -1640,6 +1640,12 @@ class Panel:
         if current not in items:
             self.var_device.set(items[0])
         self._log(f"设备列表已刷新：{len(items) - 1} 台")
+        # 刷新成功且确实有设备，就说明 adb 已就绪，解除「安全停止」锁定。
+        # 按钮上写着「点刷新重新连接」，那这一步必须真的能解锁，
+        # 否则 _safe_stopped 一旦置位就成了只能重启面板的死锁。
+        if len(items) > 1 and self._safe_stopped:
+            self._safe_stopped = False
+            self._log("设备已重新连接，可以再次启动 scrcpy")
         self._sync_ui_state()
 
     def _set_swipe_inputs_enabled(self, enabled: bool):
@@ -1765,10 +1771,18 @@ class Panel:
             pass
 
     def _set_device_state(self, ok, text, color):
-        """记录设备状态，下一次 _sync_ui_state 会刷新到界面。"""
+        """记录设备状态，下一次 _sync_ui_state 会刷新到界面。
+
+        设备重新就绪时顺手解除「安全停止」锁定：按钮提示用户「点刷新重新连接」，
+        那就必须真的能连上。否则 _safe_stopped 一旦置位就再没人清，
+        变成只能重启面板的死锁。
+        """
         self._device_ok = ok
         self._device_text = text
         self._device_color = color
+        if ok and self._safe_stopped:
+            self._safe_stopped = False
+            self._log("设备已重新连接，可以再次启动 scrcpy")
         self._sync_ui_state()
 
     # ---------------------------------------------------------- 启动/停止
