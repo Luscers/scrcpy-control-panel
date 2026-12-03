@@ -193,8 +193,10 @@ DEFAULT_CONFIG = {
     "swipe_gesture_jitter_ms": 0,
     "swipe_count": "",
     "swipe_minutes": "",
-    # 固定滑动区域：归一化矩形 {"x1","y1","x2","y2"}，None = 不限制（全屏）
+    # 固定滑动区域：归一化矩形，None = 不限制（全屏）
     "swipe_region": None,
+    # 是否在投屏窗口上叠加显示区域边框
+    "region_overlay": True,
 }
 
 
@@ -215,6 +217,14 @@ def save_config(c: dict) -> None:
 
 
 # ============================================================ Win32 透明度
+# 区域叠加层用的窗口样式：点击穿透，不抢焦点，始终置顶
+TRANSPARENT_KEY = "#ff00ff"
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x20
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_LAYERED = 0x80000
+
+
 class WinOpacity:
     GWL_EXSTYLE = -20
     WS_EX_LAYERED = 0x80000
@@ -876,6 +886,13 @@ class Panel:
         self._device_text = "检测中..."
         self._device_color = "gray"
 
+        # 区域叠加层（在投屏窗口上画区域边框）
+        self.overlay = None
+        self.overlay_canvas = None
+        self._overlay_rect = None
+        self._overlay_dirty = True
+        self._overlay_gen = 0
+
         root.title("scrcpy 控制面板")
         root.geometry("470x1000")
         root.resizable(False, False)
@@ -1248,6 +1265,20 @@ class Panel:
         UIButton(rhdr, "清除限制", "secondary", width=76, height=24,
                  cmd=self._region_clear, bg=UI_CARD).pack(side="right")
 
+        # 投屏窗口叠加显示区域边框
+        orow = tk.Frame(c_reg.body, bg=UI_CARD)
+        orow.pack(fill="x", pady=(6, 0))
+        tk.Label(orow, text="在投屏窗口上显示区域边框", bg=UI_CARD, fg=UI_FG,
+                 font=(UI_FONT, 9)).pack(side="left")
+        self.var_overlay = tk.BooleanVar(
+            value=bool(self.cfg.get("region_overlay", True)))
+        self.sw_overlay = UISwitch(orow, on=bool(self.var_overlay.get()),
+                                   bg=UI_CARD)
+        self.sw_overlay._cmd = self._on_overlay_toggle
+        self.sw_overlay.pack(side="right")
+        self.var_overlay.trace_add(
+            "write", lambda *_: self.sw_overlay.set(bool(self.var_overlay.get())))
+
         box = tk.Frame(c_reg.body, bg=UI_CARD)
         box.pack(fill="both", expand=True, pady=(6, 0))
         self.region_canvas = tk.Canvas(box, bg="#fbfbfd", height=300,
@@ -1261,6 +1292,9 @@ class Panel:
         self._region_drag_start = None
         self._region_drag_now = None
         self.root.after(200, self._region_redraw)
+        # 上次开着区域叠加的话，启动时恢复
+        if self.cfg.get("region_overlay"):
+            self.root.after(600, self._ensure_region_overlay)
 
     # ---------------------------------------------------------- 构建辅助
     def _slider_row(self, parent, label, lo, hi, val, cb, suffix=""):
@@ -1430,12 +1464,212 @@ class Panel:
         self._log("固定区域已设置：x %.0f%%~%.0f%%，y %.0f%%~%.0f%%" % (
             x1 * 100, x2 * 100, y1 * 100, y2 * 100))
         self._region_redraw()
+        self._sync_region_overlay()
+
+    # ---------------------------------------------------------- 区域叠加层
+    # 在投屏窗口上盖一层透明窗，画出固定区域的边框。
+    # 关键点（都是之前踩过的坑）：
+    #   1. 用 overrideredirect + -transparentcolor 做透明，ttk 没有别的办法
+    #   2. 必须加 WS_EX_TRANSPARENT，否则这层会挡住投屏的鼠标操作
+    #   3. 按客户区对齐（GetClientRect + ClientToScreen），用 GetWindowRect
+    #      会把标题栏算进去，导致整体上移一条标题栏
+    #   4. 找窗口要排除控制台窗口（scrcpy 会开一个标题含 MikuPhone 的控制台）
+
+    def _on_overlay_toggle(self):
+        """开关切换：立即生效并写配置。"""
+        self.var_overlay.set(bool(self.sw_overlay.get()))
+        self.cfg["region_overlay"] = bool(self.var_overlay.get())
+        save_config(self.cfg)
+        if self.cfg["region_overlay"]:
+            self._ensure_region_overlay()
+        else:
+            self._destroy_region_overlay()
+
+    def _ensure_region_overlay(self):
+        """创建叠加层窗口。已存在则直接返回。"""
+        if self.overlay is not None:
+            return
+        try:
+            top = tk.Toplevel(self.root)
+            top.overrideredirect(True)
+            top.attributes("-topmost", True)
+            try:
+                top.attributes("-transparentcolor", TRANSPARENT_KEY)
+            except Exception:
+                pass
+            cv = tk.Canvas(top, bg=TRANSPARENT_KEY, highlightthickness=0, bd=0)
+            cv.pack(fill="both", expand=True)
+            top.update_idletasks()
+
+            # 鼠标穿透 + 不抢焦点，否则会挡住投屏的手势操作
+            try:
+                hwnd = int(top.wm_frame(), 16)
+                u = ctypes.windll.user32
+                ex = u.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                u.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                                 ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+                                 | WS_EX_LAYERED)
+            except Exception:
+                pass
+
+            self.overlay = top
+            self.overlay_canvas = cv
+            self._overlay_rect = None
+            self._overlay_dirty = True
+            self._overlay_gen = getattr(self, "_overlay_gen", 0) + 1
+            self._poll_region_overlay()
+        except Exception as e:
+            self._log(f"区域叠加层启动失败：{e}")
+            self.overlay = None
+
+    def _destroy_region_overlay(self):
+        if self.overlay is not None:
+            try:
+                self.overlay.destroy()
+            except Exception:
+                pass
+        self.overlay = None
+        self.overlay_canvas = None
+        self._overlay_rect = None
+        self._overlay_gen = getattr(self, "_overlay_gen", 0) + 1
+
+    def _find_scrcpy_hwnd(self):
+        """找投屏窗口句柄（排除控制台类窗口，优先标题精确匹配）。"""
+        title = (self.var_title.get() or "MikuPhone").strip().lower()
+        u = ctypes.windll.user32
+        exact, fuzzy = [], []
+        skip_cls = ("console", "cascadia", "windowsterminal", "conhost")
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def cb(hwnd, _):
+            if not u.IsWindowVisible(hwnd):
+                return True
+            n = u.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(hwnd, buf, n + 1)
+            low = buf.value.strip().lower()
+            if title not in low:
+                return True
+            cls = ctypes.create_unicode_buffer(256)
+            u.GetClassNameW(hwnd, cls, 256)
+            if any(k in cls.value.lower() for k in skip_cls):
+                return True
+            (exact if low == title else fuzzy).append(int(hwnd))
+            return True
+
+        u.EnumWindows(cb, 0)
+        for hwnd in (exact + fuzzy):
+            rc = wintypes.RECT()
+            if u.GetClientRect(hwnd, ctypes.byref(rc)):
+                if rc.right - rc.left >= 80 and rc.bottom - rc.top >= 80:
+                    return hwnd
+        return 0
+
+    def _scrcpy_rect(self):
+        """投屏画面区的屏幕矩形（不含标题栏）。"""
+        hwnd = self._find_scrcpy_hwnd()
+        if not hwnd:
+            return None
+        u = ctypes.windll.user32
+        rc = wintypes.RECT()
+        if not u.GetClientRect(hwnd, ctypes.byref(rc)):
+            return None
+        pt = wintypes.POINT(0, 0)
+        if not u.ClientToScreen(hwnd, ctypes.byref(pt)):
+            return None
+        w, h = rc.right - rc.left, rc.bottom - rc.top
+        if w < 80 or h < 80:
+            return None
+        return int(pt.x), int(pt.y), int(w), int(h)
+
+    def _poll_region_overlay(self):
+        """跟随投屏窗口位置，并按需重绘。"""
+        gen = getattr(self, "_overlay_gen", 0)
+        if self.overlay is None:
+            return
+        if not self.cfg.get("region_overlay"):
+            try:
+                self.overlay.withdraw()
+            except Exception:
+                pass
+        else:
+            rect = self._scrcpy_rect()
+            if rect is None:
+                try:
+                    self.overlay.withdraw()
+                except Exception:
+                    pass
+            else:
+                moved = rect != getattr(self, "_overlay_rect", None)
+                if moved:
+                    self._overlay_rect = rect
+                    x, y, w, h = rect
+                    try:
+                        self.overlay.geometry(f"{w}x{h}+{x}+{y}")
+                        self.overlay.deiconify()
+                    except Exception:
+                        pass
+                if moved or getattr(self, "_overlay_dirty", False):
+                    self._overlay_dirty = False
+                    self._paint_region_overlay(rect)
+        if gen != getattr(self, "_overlay_gen", 0):
+            return
+        try:
+            self.root.after(200, self._poll_region_overlay)
+        except Exception:
+            pass
+
+    def _paint_region_overlay(self, rect):
+        """在叠加层上画区域边框。"""
+        cv = self.overlay_canvas
+        if cv is None:
+            return
+        x, y, w, h = rect
+        try:
+            cv.delete("all")
+            cv.configure(width=w, height=h)
+        except Exception:
+            return
+
+        reg = _region_of(self.cfg.get("swipe_region"))
+        if not reg:
+            return
+
+        x1 = int(reg[0] * w)
+        y1 = int(reg[1] * h)
+        x2 = int(reg[2] * w)
+        y2 = int(reg[3] * h)
+
+        # 只画边框，不做遮罩。
+        # Canvas 没有真正的 alpha：填实色会把手机画面整个盖住；
+        # 用 stipple 网点又会在整个视频上铺一层网格，同样看不下去。
+        # 边框 + 四角加重已经足够看清区域范围，不干扰看屏幕。
+
+        # 区域边框：绿色实线 + 四角加重
+        cv.create_rectangle(x1, y1, x2, y2, outline="#34c759", width=3)
+        L = max(14, int(min(w, h) * 0.04))
+        for (cx, cy, dx, dy) in ((x1, y1, 1, 1), (x2, y1, -1, 1),
+                                 (x1, y2, 1, -1), (x2, y2, -1, -1)):
+            cv.create_line(cx, cy, cx + L * dx, cy, fill="#248a3d", width=5)
+            cv.create_line(cx, cy, cx, cy + L * dy, fill="#248a3d", width=5)
+
+        # 中心提示
+        cv.create_text((x1 + x2) // 2, (y1 + y2) // 2,
+                       text="滑动区域", fill="#248a3d",
+                       font=(UI_FONT, 10, "bold"))
+
+    def _sync_region_overlay(self):
+        """区域变化时标记重绘。"""
+        self._overlay_dirty = True
 
     def _region_clear(self):
         self.cfg["swipe_region"] = None
         save_config(self.cfg)
         self._log("固定区域已清除，恢复全屏滑动")
         self._region_redraw()
+        self._sync_region_overlay()
 
     # ---------------------------------------------------------- 回调
     def _on_size(self, v=None):
@@ -2544,6 +2778,7 @@ class Panel:
         self._swipe_wake.set()
         # 让 show-watcher 线程退出，避免它对已销毁的窗口调用 root.after
         _show_watch_quit.set()
+        self._destroy_region_overlay()
         try:
             if getattr(self, "_ui_tick_id", None):
                 self.root.after_cancel(self._ui_tick_id)
