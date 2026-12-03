@@ -1181,6 +1181,8 @@ class Panel:
         self.seg_dir.pack(side="left", fill="x", expand=True)
         self.var_swipe_dir.trace_add(
             "write", lambda *_: self.seg_dir.set(self.var_swipe_dir.get()))
+        # 方向变了，可滑的主轴就变了，容量说明要跟着更新
+        self.var_swipe_dir.trace_add("write", lambda *_: self._region_redraw())
 
         self.var_swipe_pct = tk.IntVar(value=self.cfg.get("swipe_percent", 60))
         self.scale_swipe_pct = self._slider_row(
@@ -1260,8 +1262,9 @@ class Panel:
         rhdr = tk.Frame(c_reg.body, bg=UI_CARD)
         rhdr.pack(fill="x")
         self.lbl_region = tk.Label(rhdr, text="", bg=UI_CARD, fg=UI_FG2,
-                                   font=(UI_FONT, 9), anchor="w")
-        self.lbl_region.pack(side="left")
+                                   font=(UI_FONT, 9), anchor="w", justify="left",
+                                   wraplength=330)
+        self.lbl_region.pack(side="left", fill="x", expand=True)
         UIButton(rhdr, "清除限制", "secondary", width=76, height=24,
                  cmd=self._region_clear, bg=UI_CARD).pack(side="right")
 
@@ -1413,15 +1416,18 @@ class Panel:
             c.create_rectangle(x2, y1, x + w, y2, fill=shade, outline="")
             c.create_rectangle(x1, y1, x2, y2, fill="#e8f5ec",
                                outline=UI_GREEN, width=2)
-            self.lbl_region.config(
-                text="区域：x %.0f%%~%.0f%%，y %.0f%%~%.0f%%" % (
-                    reg[0] * 100, reg[2] * 100, reg[1] * 100, reg[3] * 100),
-                fg="#1a7f37")
+            # 先算文字（会顺带设置 _region_warn），再决定颜色：
+            # 区域容量本身够但当前距离装不下，同样要报警——这才是用户实际的坑
+            txt = self._region_capacity_text()
+            span, ratio = self._region_capacity()
+            small = (ratio is not None and ratio < 0.20) or getattr(self, "_region_warn", False)
+            color = UI_RED if small else "#1a7f37"
+            self.lbl_region.config(text=txt, fg=color)
         else:
             c.create_text(x + w // 2, y + h // 2,
                           text="未设置限制\n在此拖动鼠标划出矩形",
                           fill=UI_FG2, font=(UI_FONT, 9), justify="center")
-            self.lbl_region.config(text="未设置（全屏滑动）", fg=UI_FG2)
+            self.lbl_region.config(text=self._region_capacity_text(), fg=UI_FG2)
 
         if self._region_drag_start and self._region_drag_now:
             ax, ay = self._region_drag_start
@@ -1748,6 +1754,9 @@ class Panel:
         v = int(v if v is not None else self.var_swipe_pct.get())
         self.var_swipe_pct.set(v)
         self._set_slider_label(self.scale_swipe_pct, v)
+        # 距离变了，「区域够不够装」的提示也要跟着更新
+        if hasattr(self, "lbl_region"):
+            self._region_redraw()
 
     def _selected_serial(self):
         """下拉框选中的设备序列号；选“自动”或为空时返回空串。"""
@@ -1977,12 +1986,21 @@ class Panel:
             job["gesture_ms"], job["gesture_jitter_ms"], job["screen"])
         # 若设了固定区域，把起止点收进去（优先平移，装不下才缩短）
         if job.get("region"):
+            orig_len = ((to[0] - frm[0]) ** 2 + (to[1] - frm[1]) ** 2) ** 0.5
             frm, to, moved = clamp_to_region(
                 frm, to, job["region"], job["screen"][0], job["screen"][1])
+            new_len = ((to[0] - frm[0]) ** 2 + (to[1] - frm[1]) ** 2) ** 0.5
             if moved and not job.get("_region_warned"):
                 job["_region_warned"] = True
-                self.root.after(0, lambda: self._log(
-                    "  已按固定区域调整起止点"))
+                # 缩短太多会导致翻不动页，必须明确告诉用户，
+                # 否则只会看到「日志说滑了但屏幕不动」，无从判断原因。
+                if orig_len > 1 and new_len < orig_len * 0.95:
+                    pct = new_len / orig_len * 100
+                    self.root.after(0, lambda a=new_len, b=orig_len, p=pct:
+                                    self._warn_region_short(a, b, p))
+                else:
+                    self.root.after(0, lambda: self._log(
+                        "  已按固定区域平移起止点（滑动长度不变）"))
         try:
             r = run_hidden(
                 [*adb_cmd, 'shell', 'input', 'swipe',
@@ -2042,6 +2060,74 @@ class Panel:
             self._swipe_active = False
             return "已停止"
         return None
+
+    def _warn_region_short(self, new_len, orig_len, pct):
+        """固定区域把滑动距离缩短了，明确告知。
+
+        距离不足会导致「日志说滑了但屏幕不动」，用户无从判断原因。
+        阈值取屏幕高度的 20%：低于这个数大部分列表不会翻页。
+        """
+        sw, sh = self._phone_size()
+        ratio = new_len / max(1, sh)
+        if ratio < 0.20:
+            self._log(f"  ⚠️ 固定区域太小：滑动长度 {orig_len:.0f}px → {new_len:.0f}px"
+                      f"（只剩 {pct:.0f}%）")
+            self._log(f"  ⚠️ 实际行程仅占屏幕 {ratio:.0%}，很可能翻不动页。"
+                      f"建议把「距离」调小，或把区域画大一些")
+            try:
+                self.lbl_swipe.config(
+                    text=f"⚠️ 区域太小，行程仅 {new_len:.0f}px", foreground=UI_RED)
+            except Exception:
+                pass
+        else:
+            # 只是略有缩短，说明区域装不下但还够用，不必报警
+            self._log(f"  已按固定区域缩短滑动长度 {orig_len:.0f}px → {new_len:.0f}px"
+                      f"（{pct:.0f}%）")
+        self._sync_ui_state()
+
+    def _region_capacity(self):
+        """当前区域能容纳的最大滑动距离（主轴方向），返回 (像素, 占屏幕比例)。
+
+        区域无限制时返回 (None, None)。
+        """
+        reg = _region_of(self.cfg.get("swipe_region"))
+        if not reg:
+            return None, None
+        sw, sh = self._phone_size()
+        direction = self.var_swipe_dir.get() if hasattr(self, "var_swipe_dir") else "up"
+        if direction in ("up", "down"):
+            span = (reg[3] - reg[1]) * sh
+            base = sh
+        else:
+            span = (reg[2] - reg[0]) * sw
+            base = sw
+        return span, span / max(1, base)
+
+    def _region_capacity_text(self):
+        """区域容量 + 当前距离是否装得下，给界面用。"""
+        span, ratio = self._region_capacity()
+        if span is None:
+            return "未设置（全屏滑动）"
+        reg = _region_of(self.cfg.get("swipe_region"))
+        direction = self.var_swipe_dir.get() if hasattr(self, "var_swipe_dir") else "up"
+        axis = "高" if direction in ("up", "down") else "宽"
+
+        # 当前「距离」设定想滑多远？超过区域容量就会被缩短
+        sw, sh = self._phone_size()
+        try:
+            pct = int(self.var_swipe_pct.get()) / 100.0
+        except Exception:
+            pct = 0.6
+        base = sh if direction in ("up", "down") else sw
+        want = base * pct
+
+        head = (f"区域 x {reg[0]:.0%}~{reg[2]:.0%}，y {reg[1]:.0%}~{reg[3]:.0%}"
+                f"\n最多可滑 {span:.0f}px（约 {ratio:.0%} 屏幕{axis}）")
+        if want > span:
+            self._region_warn = True
+            return head + f"\n⚠️ 距离设 {want:.0f}px 装不下，会被缩到 {span:.0f}px"
+        self._region_warn = False
+        return head
 
     def _on_swipe_failed(self, detail, fails):
         """滑动失败的回调（GUI 线程）。"""
