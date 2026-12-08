@@ -26,3 +26,5 @@ set-opacity.ps1
 Thumbs.db
 .DS_Store
 desktop.ini
+# 自动化运行时的截图与日志
+_auto/
