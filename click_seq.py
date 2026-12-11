@@ -49,8 +49,24 @@ def screenshot():
     return local if os.path.exists(local) else None
 
 
-def dump_nodes(retries=2):
-    """抓元素树，返回 [{t,d,cx,cy,w,h,clk}]。失败返回空列表。"""
+# dump 结果缓存：1.5 秒内复用。
+# 一个序列里常有连续的 tap_text / if_text，每次都 dump 要 3.5 秒
+# （失败还要重试，7 秒），累积极慢。1.5 秒内的结果认为仍然有效。
+_dump_cache = {"t": 0.0, "nodes": None}
+
+DUMP_CACHE_TTL = 1.5
+
+
+def dump_nodes(retries=2, use_cache=True):
+    """抓元素树，返回 [{t,d,cx,cy,w,h,clk}]。失败返回空列表。
+
+    use_cache=True 时，1.5 秒内的结果直接复用。
+    需要确保看到最新页面时（如刚点完按钮）传 use_cache=False。
+    """
+    now = time.time()
+    if use_cache and _dump_cache["nodes"] is not None \
+            and now - _dump_cache["t"] < DUMP_CACHE_TTL:
+        return _dump_cache["nodes"]
     remote = "/sdcard/_cs.xml"
     local = os.path.join(WORK, "_cs.xml")
     for attempt in range(retries):
@@ -70,11 +86,15 @@ def dump_nodes(retries=2):
         if os.path.exists(local):
             break
     if not os.path.exists(local):
+        _dump_cache["t"] = time.time()
+        _dump_cache["nodes"] = []
         return []
     try:
         with open(local, encoding="utf-8", errors="replace") as f:
             s = f.read()
     except Exception:
+        _dump_cache["t"] = time.time()
+        _dump_cache["nodes"] = []
         return []
     out, seen = [], set()
     for m in re.finditer(r"<node([^>]*)>", a_src := s):
@@ -96,13 +116,17 @@ def dump_nodes(retries=2):
         out.append({"t": t, "d": d, "cx": (x1 + x2) // 2, "cy": (y1 + y2) // 2,
                     "w": x2 - x1, "h": y2 - y1,
                     "clk": 'clickable="true"' in a})
+    _dump_cache["t"] = time.time()
+    _dump_cache["nodes"] = out
     return out
 
 
 def tap(x, y, jitter=6):
+    """点击。点完清空 dump 缓存——页面可能已经变了。"""
     jx = random.randint(-jitter, jitter) if jitter > 0 else 0
     jy = random.randint(-jitter, jitter) if jitter > 0 else 0
     sh("input tap %d %d" % (int(x) + jx, int(y) + jy))
+    _dump_cache["nodes"] = None
 
 
 def swipe(x1, y1, x2, y2, dur=300):

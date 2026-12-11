@@ -78,6 +78,40 @@ def _config_path() -> Path:
 
 CONFIG_FILE = _config_path()
 
+
+def _project_dir() -> Path:
+    """脚本（quark_farm.py / click_seq.py）和序列文件所在目录。
+
+    打包成 exe 后 SCRCPY_DIR 是 dist\\ 目录，但 .py 脚本和
+    click_sequences.json 都在上一级。所以要单独找：从 exe 所在目录
+    向上逐级找，看哪一级有 quark_farm.py / click_sequences.json。
+    """
+    candidates = [SCRCPY_DIR, SCRCPY_DIR.parent]
+    for d in candidates:
+        if (d / "quark_farm.py").exists() or (d / "click_seq.py").exists():
+            return d
+    # 都找不到就退回 SCRCPY_DIR 的上一级（打包布局）
+    return SCRCPY_DIR.parent if getattr(sys, "frozen", False) else SCRCPY_DIR
+
+
+PROJECT_DIR = _project_dir()
+
+
+def _python_exe() -> str:
+    """跑脚本用的 Python。
+
+    打包成 exe 后 sys.executable 是 exe 自己，不能拿来跑 .py。
+    这时退到仓库内的 build-env，或用系统 python。
+    """
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    for cand in (PROJECT_DIR / "build-env" / "Scripts" / "python.exe",
+                 PROJECT_DIR / "build-env" / "Scripts" / "pythonw.exe"):
+        if cand.exists():
+            return str(cand)
+    found = shutil.which("python")
+    return found or "python"
+
 # 打包成 GUI 程序后没有控制台，但子进程默认仍会分配一个，
 # 于是每次 adb 调用都会闪一个黑框。统一从这里加隐藏标记。
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -886,6 +920,10 @@ class Panel:
         self._device_text = "检测中..."
         self._device_color = "gray"
 
+        # 自动化任务（面板里点「跑农场任务」时启动的子进程）
+        self._auto_proc = None
+        self._auto_thread = None
+
         # 区域叠加层（在投屏窗口上画区域边框）
         self.overlay = None
         self.overlay_canvas = None
@@ -952,13 +990,16 @@ class Panel:
         self.page_conn = tk.Frame(self.nb, bg=UI_BG)
         self.page_view = tk.Frame(self.nb, bg=UI_BG)
         self.page_swipe = tk.Frame(self.nb, bg=UI_BG)
+        self.page_auto = tk.Frame(self.nb, bg=UI_BG)
         self.nb.add(self.page_conn, text="  连接  ")
         self.nb.add(self.page_view, text="  画面  ")
         self.nb.add(self.page_swipe, text="  滑动  ")
+        self.nb.add(self.page_auto, text="  自动化  ")
 
         self._build_conn_page(self.page_conn)
         self._build_view_page(self.page_view)
         self._build_swipe_page(self.page_swipe)
+        self._build_auto_page(self.page_auto)
 
         # ---------- 日志区（固定底部）----------
         log_card = UICard(bot, None, stretch=True)
@@ -1471,6 +1512,247 @@ class Panel:
             x1 * 100, x2 * 100, y1 * 100, y2 * 100))
         self._region_redraw()
         self._sync_region_overlay()
+
+    # ---------------------------------------------------------- 自动化页
+    # 把 quark_farm.py / click_seq.py 集成进面板，用后台线程跑，日志接到现有日志区。
+    # 为什么用子进程而不是 import：这些脚本里有自己的 sleep 循环，
+    # 放进 GUI 线程会卡界面；开子进程还能随时强杀。
+
+    def _build_auto_page(self, page):
+        """自动化页：脚本列表 + 启动/停止 + 序列回放。"""
+        PK = {"padx": 4, "pady": (0, 8)}
+
+        # ---- 内置脚本 ----
+        c_script = UICard(page, "内置脚本")
+        c_script.pack(fill="x", **PK)
+
+        self.auto_status = tk.Label(
+            c_script.body, text="空闲", bg=UI_CARD, fg=UI_FG2,
+            font=(UI_FONT, 9), anchor="w")
+        self.auto_status.pack(fill="x", pady=(0, 6))
+
+        rows = tk.Frame(c_script.body, bg=UI_CARD)
+        rows.pack(fill="x")
+        self.btn_farm = UIButton(rows, "跑农场任务", "primary", width=112,
+                                 cmd=lambda: self._run_auto("farm"),
+                                 bg=UI_CARD)
+        self.btn_farm.pack(side="left")
+        self.btn_seq = UIButton(rows, "跑点击序列", "secondary", width=112,
+                                cmd=lambda: self._run_auto("sequence"),
+                                bg=UI_CARD)
+        self.btn_seq.pack(side="left", padx=8)
+        self.btn_auto_stop = UIButton(rows, "停止", "danger", width=74,
+                                      cmd=self._stop_auto, bg=UI_CARD)
+        self.btn_auto_stop.pack(side="left")
+
+        # 参数
+        prow = tk.Frame(c_script.body, bg=UI_CARD)
+        prow.pack(fill="x", pady=(10, 0))
+        tk.Label(prow, text="序列名", bg=UI_CARD, fg=UI_FG,
+                 font=(UI_FONT, 9), width=7, anchor="w").pack(side="left")
+        self.var_seq_name = tk.StringVar(value="夸克领肥料示例")
+        self._entry(prow, self.var_seq_name, 16).pack(side="left", ipady=3)
+
+        nrow = tk.Frame(c_script.body, bg=UI_CARD)
+        nrow.pack(fill="x", pady=(6, 0))
+        tk.Label(nrow, text="农场轮数", bg=UI_CARD, fg=UI_FG,
+                 font=(UI_FONT, 9), width=7, anchor="w").pack(side="left")
+        self.var_farm_rounds = tk.StringVar(value="1")
+        self._entry(nrow, self.var_farm_rounds, 4).pack(side="left", ipady=3)
+        tk.Label(nrow, text="（每天上限 10 次广告）", bg=UI_CARD, fg=UI_FG2,
+                 font=(UI_FONT, 8)).pack(side="left", padx=6)
+
+        # ---- 序列预览 ----
+        c_seq = UICard(page, "当前序列")
+        c_seq.pack(fill="both", expand=True, **PK)
+
+        br = tk.Frame(c_seq.body, bg=UI_CARD)
+        br.pack(fill="x", pady=(0, 6))
+        self.btn_seq_reload = UIButton(br, "刷新列表", "secondary", width=76,
+                                       height=24, cmd=self._refresh_seqs,
+                                       bg=UI_CARD)
+        self.btn_seq_reload.pack(side="right")
+        self.btn_seq_open = UIButton(br, "取点新建", "secondary", width=76,
+                                     height=24, cmd=self._open_picker,
+                                     bg=UI_CARD)
+        self.btn_seq_open.pack(side="right", padx=6)
+
+        self.txt_seq = tk.Text(c_seq.body, height=8, bg="#fbfbfd", fg="#3a3a3c",
+                               relief="flat", borderwidth=0, highlightthickness=1,
+                               highlightbackground="#eef0f4",
+                               font=("Consolas", 9), padx=8, pady=6)
+        self.txt_seq.pack(fill="both", expand=True)
+        self.txt_seq.configure(state="disabled")
+
+        self.root.after(300, self._refresh_seqs)
+        self.root.after(300, self._sync_auto_state)
+
+    # ---- 自动化：状态 ----
+    def _sync_auto_state(self):
+        """按 _auto_proc 是否在跑，更新按钮状态。"""
+        running = (self._auto_proc is not None
+                   and self._auto_proc.poll() is None)
+        if not hasattr(self, "btn_farm"):
+            return
+        state = "disabled" if running else "normal"
+        try:
+            self.btn_farm.config(state=state)
+            self.btn_seq.config(state=state)
+            self.btn_auto_stop.config(state="normal" if running else "disabled")
+        except Exception:
+            pass
+
+    def _set_auto_status(self, text, color=UI_FG2):
+        try:
+            self.auto_status.config(text=text, foreground=color)
+        except Exception:
+            pass
+
+    # ---- 自动化：列出序列 ----
+    def _refresh_seqs(self):
+        """读取 click_sequences.json，显示在预览框里。"""
+        path = os.path.join(str(PROJECT_DIR), "click_sequences.json")
+        lines = []
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            seqs = data.get("sequences", {})
+            if not seqs:
+                lines.append("（还没有序列）")
+            for name, seq in seqs.items():
+                steps = seq.get("steps") or []
+                desc = seq.get("description", "")
+                lines.append("%s  [%d 步]  %s" % (name, len(steps), desc))
+                for i, st in enumerate(steps, 1):
+                    t = st.get("type", "?")
+                    extra = ""
+                    if t == "tap":
+                        extra = "(%s,%s)" % (st.get("x"), st.get("y"))
+                    elif t == "tap_text":
+                        extra = "「%s」" % st.get("keyword", "")
+                    elif t == "wait":
+                        extra = "%ss" % st.get("sec")
+                    elif t == "repeat":
+                        extra = "x%s" % st.get("times")
+                    note = st.get("note", "")
+                    lines.append("   %d. %-9s %-22s %s" % (i, t, extra, note))
+                lines.append("")
+        except FileNotFoundError:
+            lines.append("找不到 click_sequences.json")
+        except Exception as e:
+            lines.append("读取失败: %s" % e)
+
+        try:
+            self.txt_seq.configure(state="normal")
+            self.txt_seq.delete("1.0", "end")
+            self.txt_seq.insert("end", "\n".join(lines))
+            self.txt_seq.configure(state="disabled")
+        except Exception:
+            pass
+
+    # ---- 自动化：打开取点窗口 ----
+    def _open_picker(self):
+        """调 click_seq.py 的取点界面（独立进程，避免阻塞面板）。"""
+        script = os.path.join(str(PROJECT_DIR), "click_seq.py")
+        if not os.path.exists(script):
+            messagebox.showerror("找不到脚本", script)
+            return
+        try:
+            subprocess.Popen(
+                [_python_exe(), "-X", "utf8", script, "record", "新序列"],
+                cwd=str(PROJECT_DIR),
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            self._log("已打开取点窗口，录完记得保存")
+        except Exception as e:
+            self._log(f"打开取点窗口失败：{e}")
+
+    # ---- 自动化：启动 ----
+    def _run_auto(self, kind):
+        if self._auto_proc is not None and self._auto_proc.poll() is None:
+            messagebox.showinfo("提示", "已有任务在跑，先停止")
+            return
+
+        if kind == "farm":
+            rounds = (self.var_farm_rounds.get() or "1").strip()
+            if not rounds.isdigit():
+                messagebox.showerror("参数错误", "轮数必须是数字")
+                return
+            script = os.path.join(str(PROJECT_DIR), "quark_farm.py")
+            args = [_python_exe(), "-X", "utf8", script, "auto", rounds]
+            label = f"农场任务（{rounds} 轮）"
+        else:
+            name = (self.var_seq_name.get() or "").strip()
+            if not name:
+                messagebox.showerror("参数错误", "序列名不能为空")
+                return
+            script = os.path.join(str(SCRCPY_DIR), "click_seq.py")
+            args = [_python_exe(), "-X", "utf8", script, "run", name]
+            label = f"点击序列「{name}」"
+
+        if not os.path.exists(script):
+            messagebox.showerror("找不到脚本", script)
+            return
+
+        self._log("=" * 40)
+        self._log(f"启动 {label}")
+        try:
+            self._auto_proc = subprocess.Popen(
+                args, cwd=str(PROJECT_DIR),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        except Exception as e:
+            self._log(f"❌ 启动失败: {e}")
+            self._auto_proc = None
+            return
+
+        self._set_auto_status(f"运行中：{label}", "darkgreen")
+        self._sync_auto_state()
+        threading.Thread(target=self._read_auto_output,
+                         args=(self._auto_proc,), daemon=True).start()
+
+    def _read_auto_output(self, proc):
+        """把子进程输出转发到日志区，结束后恢复按钮。"""
+        try:
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    self.root.after(0, lambda l=line: self._log("  " + l))
+        except Exception as e:
+            self.root.after(0, lambda err=e: self._log(f"读取输出出错: {err}"))
+        finally:
+            code = proc.poll()
+            self.root.after(0, lambda c=code: self._auto_done(c))
+
+    def _auto_done(self, code):
+        self._auto_proc = None
+        ok = (code == 0)
+        self._set_auto_status(
+            "已完成" if ok else f"已结束（退出码 {code}）",
+            "darkgreen" if ok else UI_RED)
+        self._log(f"自动化结束，退出码 {code}")
+        self._sync_auto_state()
+
+    def _stop_auto(self):
+        proc = self._auto_proc
+        if proc is None or proc.poll() is not None:
+            return
+        self._log("正在停止自动化任务...")
+        try:
+            proc.terminate()
+            time.sleep(0.8)
+            if proc.poll() is None:
+                proc.kill()
+        except Exception as e:
+            self._log(f"停止失败: {e}")
+        self._set_auto_status("已手动停止", UI_RED)
+        self._sync_auto_state()
+        # 顺带把滑动循环也停了，避免残留
+        try:
+            if self._swipe_active:
+                self._halt_swipe(1.0, "[自动化]")
+        except Exception:
+            pass
 
     # ---------------------------------------------------------- 区域叠加层
     # 在投屏窗口上盖一层透明窗，画出固定区域的边框。
@@ -2877,6 +3159,17 @@ class Panel:
             except Exception:
                 pass
             self.tray = None
+        # 结束自动化子进程，避免残留
+        try:
+            if self._auto_proc is not None and self._auto_proc.poll() is None:
+                self._auto_proc.terminate()
+                time.sleep(0.5)
+                if self._auto_proc.poll() is None:
+                    self._auto_proc.kill()
+        except Exception:
+            pass
+        self._auto_proc = None
+
         # 退出时直接走阻塞版：没有 GUI 可等，_stop() 的异步收尾也来不及跑
         try:
             self._stop_blocking()
