@@ -1,0 +1,48 @@
+{
+  "sequences": {
+    "夸克领肥料示例": {
+      "description": "演示：优先按文字找按钮，抓不到时用备用坐标",
+      "device": [
+        1080,
+        2400
+      ],
+      "steps": [
+        {
+          "type": "tap_text",
+          "keyword": "去完成",
+          "fallback": {
+            "x": 910,
+            "y": 1336
+          },
+          "note": "找「去完成」；自绘页面用备用坐标"
+        },
+        {
+          "type": "wait",
+          "sec": 25,
+          "note": "广告页停留，不点任何东西"
+        },
+        {
+          "type": "if_text",
+          "keyword": "我知道啦",
+          "then": [
+            {
+              "type": "tap_text",
+              "keyword": "我知道啦",
+              "fallback": {
+                "x": 540,
+                "y": 1681
+              },
+              "note": "关完成任务弹窗"
+            }
+          ],
+          "else": [
+            {
+              "type": "back",
+              "note": "没弹窗就返回"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
