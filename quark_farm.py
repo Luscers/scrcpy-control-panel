@@ -284,17 +284,17 @@ def back_to_list(max_tries=4):
     return False
 
 
-def run_ad_task(max_rounds=10):
-    """跑「浏览广告得肥料」任务，直到上限。"""
+def run_ad_task(max_rounds=10, keyword="浏览广告"):
+    """跑激励视频类任务（浏览广告/看视频得肥料），直到上限。"""
     done = 0
     for i in range(max_rounds):
         if not back_to_list():
             log("无法回到任务列表，停止")
             break
         tasks = parse_tasks(dump_nodes())
-        t = find_task(tasks, "浏览广告")
+        t = find_task(tasks, keyword)
         if not t:
-            log("没找到广告任务，可能已完成或页面变了")
+            log("没找到任务「%s」，可能已完成或页面变了" % keyword)
             log("当前任务: %s" % [x["name"] for x in tasks])
             break
         if not is_safe_task(t):
@@ -334,7 +334,7 @@ def run_ad_task(max_rounds=10):
 
         # 判断是否真的完成
         tasks2 = parse_tasks(nodes)
-        t2 = find_task(tasks2, "浏览广告")
+        t2 = find_task(tasks2, keyword)
         if t2 and t2["progress"]:
             log("  现在进度: %s" % t2["progress"])
             if t2["progress"] == t["progress"]:
@@ -364,6 +364,7 @@ def run_ad_task(max_rounds=10):
 #   参与夺宝赢免单 / 邀请好友助力 / 福利中心兑换
 ALLOW_NAME_KEYWORDS = (
     "浏览广告",          # 广告浏览，纯等待
+    "看视频得肥料",      # 激励视频，实测纯等待 25s 即到账（1/10 -> 2/10）
     "挑战",              # 游戏试玩，纯停留（不游玩）
     "解谜",
     "塔防",
@@ -452,7 +453,9 @@ def cmd_auto(args):
     log("=== 开始，%d 个循环 ===" % rounds)
     for i in range(rounds):
         log("--- 循环 %d/%d ---" % (i + 1, rounds))
-        run_ad_task()
+        run_ad_task(keyword="浏览广告")
+        time.sleep(random.uniform(5, 10))
+        run_ad_task(keyword="看视频")
         time.sleep(random.uniform(5, 10))
         run_game_task()
         if i + 1 < rounds:
@@ -467,9 +470,11 @@ if __name__ == "__main__":
         cmd_scan()
     elif cmd == "ad":
         run_ad_task(int(args[0]) if args else 10)
+    elif cmd == "video":
+        run_ad_task(int(args[0]) if args else 10, keyword="看视频")
     elif cmd == "game":
         run_game_task(args[0] if args else None)
     elif cmd == "auto":
         cmd_auto(args)
     else:
-        print("命令: scan | ad [次数] | game [关键词] | auto [轮数]")
+        print("命令: scan | ad [次数] | video [次数] | game [关键词] | auto [轮数]")
