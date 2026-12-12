@@ -294,6 +294,15 @@ def run_ad_task(max_rounds=10, keyword="浏览广告"):
         tasks = parse_tasks(dump_nodes())
         t = find_task(tasks, keyword)
         if not t:
+            # 任务可能在下方，先滚动再找
+            for _ in range(3):
+                swipe(2000, 800, 300)
+                time.sleep(1.5)
+                tasks = parse_tasks(dump_nodes())
+                t = find_task(tasks, keyword)
+                if t:
+                    break
+        if not t:
             log("没找到任务「%s」，可能已完成或页面变了" % keyword)
             log("当前任务: %s" % [x["name"] for x in tasks])
             break
@@ -404,6 +413,14 @@ def run_game_task(keyword=None, max_rounds=3):
             break
         tasks = parse_tasks(dump_nodes())
         cands = [t for t in tasks if t["btn_text"] == "玩游戏"]
+        if not cands:
+            for _ in range(3):
+                swipe(2000, 800, 300)
+                time.sleep(1.5)
+                tasks = parse_tasks(dump_nodes())
+                cands = [t for t in tasks if t["btn_text"] == "玩游戏"]
+                if cands:
+                    break
         if keyword:
             cands = [t for t in cands if keyword in t["name"]]
         if not cands:
