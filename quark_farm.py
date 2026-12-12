@@ -281,7 +281,140 @@ def back_to_list(max_tries=4):
         log("  在夸克内但不在任务页，按返回")
         sh("input keyevent KEYCODE_BACK")
         time.sleep(2)
-    return False
+    # 兜底：还退不出去就 HOME + 重开夸克
+    log("  退不出去，HOME + 重开夸克")
+    sh("input keyevent KEYCODE_HOME")
+    time.sleep(1)
+    sh("monkey -p com.quark.browser -c android.intent.category.LAUNCHER 1")
+    time.sleep(3)
+    nodes = dump_nodes()
+    return any("做任务" in n["t"] or n["t"] == "去完成" for n in nodes)
+
+
+def find_button_by_text(text, nodes=None):
+    """在元素树里按文字找可点按钮（text 或 content-desc）。"""
+    if nodes is None:
+        nodes = dump_nodes()
+    for n in nodes:
+        if n.get('clk') and (text in (n['t'] or '') or text in (n.get('d') or '')):
+            return n
+    return None
+
+
+def handle_visit_dialogs(max_steps=4):
+    """处理跳转第三方 App 时的弹窗链：
+    1. 夸克「将打开外部应用，是否允许」→ 点「允许」
+    2. MIUI「夸克想要打开 XX，是否允许」→ 点「始终允许」
+    3. 遇到 CAPTCHA/登录页 → 返回 True 表示「需要人工」
+    """
+    need_human = False
+    for step in range(max_steps):
+        time.sleep(2)
+        nodes = dump_nodes()
+        # 检查是否遇到 CAPTCHA / 登录页
+        for n in nodes:
+            t = (n['t'] or '') + (n.get('d') or '')
+            if any(k in t for k in ('拼图', '滑块', '验证', '身份核实', '登录', '验证码')):
+                log("  ⚠️ 遇到验证/登录页「%s」，跳过此任务" % t[:20])
+                need_human = True
+                break
+        if need_human:
+            break
+        # 夸克弹窗：「允许」
+        n = find_button_by_text('允许', nodes)
+        if n and n['clk']:
+            log("  点夸克弹窗「允许」@(%d,%d)" % (n['cx'], n['cy']))
+            tap(n['cx'], n['cy'])
+            continue
+        # MIUI 弹窗：「始终允许」或「允许」
+        n = find_button_by_text('始终允许', nodes)
+        if n and n['clk']:
+            log("  点 MIUI「始终允许」@(%d,%d)" % (n['cx'], n['cy']))
+            tap(n['cx'], n['cy'])
+            continue
+        # 都没弹窗了，退出
+        break
+    return need_human
+
+
+def run_visit_task(keyword=None, max_rounds=6):
+    """跑第三方跳转任务：点去完成 → 处理弹窗链 → 可能点签到/领取 → 等待 → 返回。"""
+    done = 0
+    tried = {}
+    skip = set()
+    for i in range(max_rounds):
+        if not back_to_list():
+            break
+        tasks = parse_tasks(dump_nodes())
+        t = find_task(tasks, keyword) if keyword and keyword not in skip else None
+        if not t:
+            for tk in VISIT_NAME_KEYWORDS:
+                if tk in skip:
+                    continue
+                t = find_task(tasks, tk)
+                if t:
+                    break
+        if not t:
+            for _ in range(3):
+                swipe(2000, 800, 300)
+                time.sleep(1.5)
+                tasks = parse_tasks(dump_nodes())
+                t = find_task(tasks, keyword) if keyword else None
+                if not t:
+                    for tk in VISIT_NAME_KEYWORDS:
+                        t = find_task(tasks, tk)
+                        if t:
+                            break
+                if t:
+                    break
+        if not t:
+            log("没有可跑的跳转任务")
+            break
+
+        # 防死循环：同一任务试过 2 次没进展就跳过
+        task_key = t["name"]
+        tried[task_key] = tried.get(task_key, 0) + 1
+        if tried[task_key] > 2:
+            log("  「%s」已试 %d 次无进展，跳过" % (task_key, tried[task_key]))
+            skip.add(task_key)
+            continue
+
+        log("第 %d 轮：点「%s」@(%d,%d)" % (i + 1, t["name"], t["cx"], t["cy"]))
+        tap(t["cx"], t["cy"])
+        time.sleep(3)
+
+        # 处理弹窗链（夸克允许 → MIUI 允许 → 检测 CAPTCHA）
+        need_human = handle_visit_dialogs()
+        if need_human:
+            log("  此任务需要人工验证，跳过")
+            exit_third_party()
+            time.sleep(1)
+            back_to_list()
+            continue
+
+        time.sleep(2)
+        nodes = dump_nodes()
+
+        # 在跳转页面找动作按钮（签到/领取等）
+        for btn_text in VISIT_ACTION_BUTTONS:
+            n = find_button_by_text(btn_text, nodes)
+            if n:
+                log("  点击「%s」@(%d,%d)" % (n['t'] or n.get('d'), n["cx"], n["cy"]))
+                tap(n["cx"], n["cy"])
+                time.sleep(3)
+                break
+
+        log("  停留 %d 秒" % VISIT_WAIT)
+        time.sleep(VISIT_WAIT)
+
+        exit_third_party()
+        time.sleep(1)
+        back_to_list()
+        nodes = dump_nodes()
+        dismiss_dialog(nodes)
+        done += 1
+        log("  ✓ 完成一轮")
+    log("跳转任务结束，共跑 %d 轮" % done)
 
 
 def run_ad_task(max_rounds=10, keyword="浏览广告"):
@@ -386,6 +519,19 @@ DENY_KEYWORDS = (
     "签到", "红包", "话费", "薅羊毛", "赚钱", "刷视频",
 )
 
+# 跳转到第三方 App 的任务（用户明确要求支持）
+# 流程：点去完成 → 处理确认弹窗 → 可能点签到/领取按钮 → 等待 → 返回
+VISIT_WAIT = 20
+VISIT_ACTION_BUTTONS = ("签到", "领取", "打开", "立即", "免费领",
+                        "开红包", "去签到", "立即领取", "去看看", "去逛逛")
+VISIT_CONFIRM_BUTTONS = ("确认", "继续", "允许", "确定", "我知道了")
+VISIT_NAME_KEYWORDS = (
+    "去中国移动签到有礼",
+    "去大众点评开红包",
+    "美团刷视频赚钱",
+    "去淘宝免费领话费",
+)
+
 
 def is_safe_task(t):
     """任务是否属于「进去等待即可完成、且不涉消费」的安全类型。
@@ -393,6 +539,9 @@ def is_safe_task(t):
     白名单命中 + 黑名单未命中 才算安全。
     """
     blob = (t.get("name") or "") + (t.get("desc") or "")
+    # 跳转类任务白名单优先（用户明确要求支持），再走黑名单
+    if any(k in blob for k in VISIT_NAME_KEYWORDS):
+        return True
     if any(k in blob for k in DENY_KEYWORDS):
         return False
     return any(k in blob for k in ALLOW_NAME_KEYWORDS)
@@ -474,6 +623,8 @@ def cmd_auto(args):
         time.sleep(random.uniform(5, 10))
         run_ad_task(keyword="看视频")
         time.sleep(random.uniform(5, 10))
+        run_visit_task()
+        time.sleep(random.uniform(5, 10))
         run_game_task()
         if i + 1 < rounds:
             time.sleep(random.uniform(10, 20))
@@ -489,9 +640,11 @@ if __name__ == "__main__":
         run_ad_task(int(args[0]) if args else 10)
     elif cmd == "video":
         run_ad_task(int(args[0]) if args else 10, keyword="看视频")
+    elif cmd == "visit":
+        run_visit_task(args[0] if args else None)
     elif cmd == "game":
         run_game_task(args[0] if args else None)
     elif cmd == "auto":
         cmd_auto(args)
     else:
-        print("命令: scan | ad [次数] | video [次数] | game [关键词] | auto [轮数]")
+        print("命令: scan | ad [次数] | video [次数] | visit [关键词] | game [关键词] | auto [轮数]")
