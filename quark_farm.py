@@ -269,9 +269,12 @@ def back_to_list(max_tries=4):
     for i in range(max_tries):
         pkg, act = foreground()
         if is_third_party(pkg, act):
-            log("  当前在第三方页(%s)，尝试点关闭" % (act or pkg).split(".")[-1])
+            log("  在第三方页(%s)，尝试点关闭" % (act or pkg).split(".")[-1])
             exit_third_party()
             time.sleep(2)
+            # 外部 App 试 2 次退不出就直接 HOME，不磨蹭
+            if i >= 1:
+                break
             continue
         # 在夸克主界面
         nodes = dump_nodes()
@@ -281,8 +284,8 @@ def back_to_list(max_tries=4):
         log("  在夸克内但不在任务页，按返回")
         sh("input keyevent KEYCODE_BACK")
         time.sleep(2)
-    # 兜底：还退不出去就 HOME + 重开夸克
-    log("  退不出去，HOME + 重开夸克")
+    # 兜底：HOME + 重开夸克
+    log("  HOME + 重开夸克")
     sh("input keyevent KEYCODE_HOME")
     time.sleep(1)
     sh("monkey -p com.quark.browser -c android.intent.category.LAUNCHER 1")
@@ -305,28 +308,18 @@ def handle_visit_dialogs(max_steps=4):
     """处理跳转第三方 App 时的弹窗链：
     1. 夸克「将打开外部应用，是否允许」→ 点「允许」
     2. MIUI「夸克想要打开 XX，是否允许」→ 点「始终允许」
-    3. 遇到 CAPTCHA/登录页 → 返回 True 表示「需要人工」
+    3. 遇到登录/CAPTCHA 页 → 不跳过，正常停留等待即可（用户要求）
     """
-    need_human = False
     for step in range(max_steps):
         time.sleep(2)
         nodes = dump_nodes()
-        # 检查是否遇到 CAPTCHA / 登录页
-        for n in nodes:
-            t = (n['t'] or '') + (n.get('d') or '')
-            if any(k in t for k in ('拼图', '滑块', '验证', '身份核实', '登录', '验证码')):
-                log("  ⚠️ 遇到验证/登录页「%s」，跳过此任务" % t[:20])
-                need_human = True
-                break
-        if need_human:
-            break
         # 夸克弹窗：「允许」
         n = find_button_by_text('允许', nodes)
         if n and n['clk']:
             log("  点夸克弹窗「允许」@(%d,%d)" % (n['cx'], n['cy']))
             tap(n['cx'], n['cy'])
             continue
-        # MIUI 弹窗：「始终允许」或「允许」
+        # MIUI 弹窗：「始终允许」
         n = find_button_by_text('始终允许', nodes)
         if n and n['clk']:
             log("  点 MIUI「始终允许」@(%d,%d)" % (n['cx'], n['cy']))
@@ -334,7 +327,6 @@ def handle_visit_dialogs(max_steps=4):
             continue
         # 都没弹窗了，退出
         break
-    return need_human
 
 
 def run_visit_task(keyword=None, max_rounds=6):
@@ -346,8 +338,17 @@ def run_visit_task(keyword=None, max_rounds=6):
         if not back_to_list():
             break
         tasks = parse_tasks(dump_nodes())
-        t = find_task(tasks, keyword) if keyword and keyword not in skip else None
+        t = find_task(tasks, keyword) if keyword else None
         if not t:
+            for tk in VISIT_NAME_KEYWORDS:
+                t = find_task(tasks, tk)
+                if t:
+                    break
+        # 找到后检查是否已跳过
+        if t and t["name"] in skip:
+            log("  「%s」已跳过，不再尝试" % t["name"])
+            t = None
+            # 尝试找其他任务
             for tk in VISIT_NAME_KEYWORDS:
                 if tk in skip:
                     continue
@@ -383,16 +384,10 @@ def run_visit_task(keyword=None, max_rounds=6):
         tap(t["cx"], t["cy"])
         time.sleep(3)
 
-        # 处理弹窗链（夸克允许 → MIUI 允许 → 检测 CAPTCHA）
-        need_human = handle_visit_dialogs()
-        if need_human:
-            log("  此任务需要人工验证，跳过")
-            exit_third_party()
-            time.sleep(1)
-            back_to_list()
-            continue
+        # 处理弹窗链（夸克允许 → MIUI 允许）
+        handle_visit_dialogs()
 
-        time.sleep(2)
+        # 不管遇到什么页面（登录/CAPTCHA/正常），都停留等待
         nodes = dump_nodes()
 
         # 在跳转页面找动作按钮（签到/领取等）
