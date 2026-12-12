@@ -1562,6 +1562,28 @@ class Panel:
         tk.Label(nrow, text="（每天上限 10 次广告）", bg=UI_CARD, fg=UI_FG2,
                  font=(UI_FONT, 8)).pack(side="left", padx=6)
 
+        # ---- 浏览器任务（小米浏览器任务中心，与夸克农场分开）----
+        c_browser = UICard(page, "浏览器任务 · 小米浏览器")
+        c_browser.pack(fill="x", **PK)
+
+        self.browser_status = tk.Label(
+            c_browser.body, text="空闲", bg=UI_CARD, fg=UI_FG2,
+            font=(UI_FONT, 9), anchor="w")
+        self.browser_status.pack(fill="x", pady=(0, 6))
+
+        brow = tk.Frame(c_browser.body, bg=UI_CARD)
+        brow.pack(fill="x")
+        self.btn_browser_run = UIButton(
+            brow, "跑浏览器任务", "primary", width=128,
+            cmd=lambda: self._run_auto("browser"), bg=UI_CARD)
+        self.btn_browser_run.pack(side="left")
+        self.btn_browser_scan = UIButton(
+            brow, "扫描任务", "secondary", width=88,
+            cmd=lambda: self._run_auto("browser_scan"), bg=UI_CARD)
+        self.btn_browser_scan.pack(side="left", padx=8)
+        tk.Label(brow, text="浏览/体验/打卡自动做，看视频跳过",
+                 bg=UI_CARD, fg=UI_FG2, font=(UI_FONT, 8)).pack(side="left", padx=4)
+
         # ---- 序列预览 ----
         c_seq = UICard(page, "当前序列")
         c_seq.pack(fill="both", expand=True, **PK)
@@ -1598,6 +1620,8 @@ class Panel:
         try:
             self.btn_farm.config(state=state)
             self.btn_seq.config(state=state)
+            self.btn_browser_run.config(state=state)
+            self.btn_browser_scan.config(state=state)
             self.btn_auto_stop.config(state="normal" if running else "disabled")
         except Exception:
             pass
@@ -1680,6 +1704,14 @@ class Panel:
             script = os.path.join(str(PROJECT_DIR), "quark_farm.py")
             args = [_python_exe(), "-X", "utf8", script, "auto", rounds]
             label = f"农场任务（{rounds} 轮）"
+        elif kind == "browser":
+            script = os.path.join(str(PROJECT_DIR), "miui_browser.py")
+            args = [_python_exe(), "-X", "utf8", script, "run"]
+            label = "浏览器任务"
+        elif kind == "browser_scan":
+            script = os.path.join(str(PROJECT_DIR), "miui_browser.py")
+            args = [_python_exe(), "-X", "utf8", script, "scan"]
+            label = "浏览器任务扫描"
         else:
             name = (self.var_seq_name.get() or "").strip()
             if not name:
@@ -1707,6 +1739,12 @@ class Panel:
             return
 
         self._set_auto_status(f"运行中：{label}", "darkgreen")
+        # 浏览器任务也更新自己的状态
+        if kind in ("browser", "browser_scan"):
+            try:
+                self.browser_status.config(text=f"运行中：{label}", foreground="darkgreen")
+            except Exception:
+                pass
         self._sync_auto_state()
         threading.Thread(target=self._read_auto_output,
                          args=(self._auto_proc,), daemon=True).start()
@@ -1727,9 +1765,13 @@ class Panel:
     def _auto_done(self, code):
         self._auto_proc = None
         ok = (code == 0)
-        self._set_auto_status(
-            "已完成" if ok else f"已结束（退出码 {code}）",
-            "darkgreen" if ok else UI_RED)
+        status_text = "已完成" if ok else f"已结束（退出码 {code}）"
+        status_color = "darkgreen" if ok else UI_RED
+        self._set_auto_status(status_text, status_color)
+        try:
+            self.browser_status.config(text=status_text, foreground=status_color)
+        except Exception:
+            pass
         self._log(f"自动化结束，退出码 {code}")
         self._sync_auto_state()
 
