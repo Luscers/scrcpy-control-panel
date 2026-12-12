@@ -219,53 +219,116 @@ def cmd_scan():
         print(f"  {mark} {t['name'][:30]!r} btn={t['btn']!r} {t['action']}")
 
 
-def run_browse_task(t):
-    """浏览 15 秒任务：点去浏览 → 停留 → 返回。"""
-    log("  点「%s」@(%d,%d)" % (t['btn'], t['cx'], t['cy']))
-    tap(t['cx'], t['cy'])
-    time.sleep(3)
-    log("  停留 %d 秒（浏览任务）" % BROWSE_WAIT)
-    time.sleep(BROWSE_WAIT)
-    # 返回任务中心
+def get_coins():
+    """抓取当前金币余额。返回数字，抓不到返回 None。"""
+    nodes = dump_nodes()
+    for n in nodes:
+        t = n["t"] or ""
+        m = re.search(r"金币收益\s*(\d+)", t)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def snapshot_task(t):
+    """记录任务当前按钮文字。"""
+    if t.get("btn"):
+        return t["btn"]
+    nodes = dump_nodes()
+    for n in nodes:
+        if n["clk"] and abs(n["cy"] - t["cy"]) < 80 and abs(n["cx"] - t["cx"]) < 100:
+            return n["t"] or n.get("d") or ""
+    return ""
+
+
+def verify_success(t, old_btn, old_coins=None):
+    """完成后验证：金币增加 或 按钮变化 = 成功。"""
+    time.sleep(2)
+    # 金币检测
+    if old_coins is not None:
+        new_coins = get_coins()
+        if new_coins is not None and new_coins > old_coins:
+            log("  金币增加: %d -> %d (+%d)" % (old_coins, new_coins, new_coins - old_coins))
+            return True
+        if new_coins is not None:
+            log("  金币未变: %d -> %d" % (old_coins, new_coins))
+    # 按钮检测
+    if not old_btn:
+        log("  无法验证（未记录按钮初始状态）")
+        return False
+    nodes = dump_nodes()
+    for n in nodes:
+        if n["clk"] and abs(n["cy"] - t["cy"]) < 120 and abs(n["cx"] - t["cx"]) < 120:
+            new_btn = n["t"] or n.get("d") or ""
+            if new_btn != old_btn:
+                log("  按钮变化: [%s] -> [%s]" % (old_btn, new_btn))
+                return True
+            else:
+                log("  按钮未变: [%s]，未完成" % old_btn)
+                return False
+    log("  按钮已消失，视为完成")
+    return True
+
+
+def return_to_task_center():
+    """返回任务中心。"""
     for _ in range(5):
         pkg, act = foreground()
         if "browser" in (pkg or "") and "TaskCenter" in (act or ""):
-            break
+            nodes = dump_nodes()
+            if any("任务中心" in (n["t"] or "") for n in nodes):
+                return True
         sh("input keyevent KEYCODE_BACK")
         time.sleep(2)
-    log("  ✓ 浏览任务完成")
+    return False
+
+
+def run_browse_task(t):
+    """浏览任务：点按钮 -> 停留 -> 返回 -> 验证（金币+按钮）。"""
+    old_btn = snapshot_task(t)
+    old_coins = get_coins()
+    log("  点 [%s] @(%d,%d)" % (t["btn"], t["cx"], t["cy"]))
+    tap(t["cx"], t["cy"])
+    time.sleep(3)
+    log("  停留 %d 秒（浏览）" % BROWSE_WAIT)
+    time.sleep(BROWSE_WAIT)
+    return_to_task_center()
+    ok = verify_success(t, old_btn, old_coins)
+    log("  %s 浏览任务%s" % ("OK" if ok else "FAIL", "完成" if ok else "未完成"))
+    return ok
 
 
 def run_checkin_task(t):
-    """打卡任务：点去打卡。"""
-    log("  点「%s」@(%d,%d)" % (t['btn'], t['cx'], t['cy']))
-    tap(t['cx'], t['cy'])
+    """打卡任务：点按钮 -> 验证。"""
+    old_btn = snapshot_task(t)
+    old_coins = get_coins()
+    log("  点 [%s] @(%d,%d)" % (t["btn"], t["cx"], t["cy"]))
+    tap(t["cx"], t["cy"])
     time.sleep(3)
-    # 可能弹出打卡成功弹窗，关掉
     nodes = dump_nodes()
     for n in nodes:
-        if n['clk'] and n['t'] in ("我知道了", "确定", "知道了", "好的"):
-            tap(n['cx'], n['cy'])
+        if n["clk"] and n["t"] in ("我知道了", "确定", "知道了", "好的"):
+            tap(n["cx"], n["cy"])
             time.sleep(1)
             break
-    log("  ✓ 打卡完成")
+    ok = verify_success(t, old_btn, old_coins)
+    log("  %s 打卡任务%s" % ("OK" if ok else "FAIL", "完成" if ok else "未完成"))
+    return ok
 
 
 def run_visit_task(t):
-    """体验应用任务：点去体验 → 停留 → 返回。"""
-    log("  点「%s」@(%d,%d)" % (t['btn'], t['cx'], t['cy']))
-    tap(t['cx'], t['cy'])
+    """体验任务：点按钮 -> 停留 -> 返回 -> 验证（金币+按钮）。"""
+    old_btn = snapshot_task(t)
+    old_coins = get_coins()
+    log("  点 [%s] @(%d,%d)" % (t["btn"], t["cx"], t["cy"]))
+    tap(t["cx"], t["cy"])
     time.sleep(5)
-    log("  停留 %d 秒（体验任务）" % VISIT_WAIT)
+    log("  停留 %d 秒（体验）" % VISIT_WAIT)
     time.sleep(VISIT_WAIT)
-    # 返回任务中心
-    for _ in range(5):
-        pkg, act = foreground()
-        if "browser" in (pkg or "") and "TaskCenter" in (act or ""):
-            break
-        sh("input keyevent KEYCODE_BACK")
-        time.sleep(2)
-    log("  ✓ 体验任务完成")
+    return_to_task_center()
+    ok = verify_success(t, old_btn, old_coins)
+    log("  %s 体验任务%s" % ("OK" if ok else "FAIL", "完成" if ok else "未完成"))
+    return ok
 
 
 def cmd_run():
@@ -275,24 +338,29 @@ def cmd_run():
     nodes = dump_nodes()
     tasks = parse_tasks(nodes)
     log("找到 %d 个任务" % len(tasks))
-    done = 0
+    done, failed = 0, 0
     for t in tasks:
-        if t['skip']:
-            log("  ✗ 跳过「%s」（%s）" % (t['name'][:20], t['btn']))
+        if t["skip"]:
+            log("  SKIP [%s]" % t["name"][:20])
             continue
-        if t['action'] == 'unknown':
-            log("  ? 未知操作「%s」，跳过" % t['name'][:20])
+        if t["action"] == "unknown":
+            log("  ? 未知操作 [%s]，跳过" % t["name"][:20])
             continue
-        log("第 %d 个：「%s」" % (done + 1, t['name'][:24]))
-        if t['action'] == 'browse':
-            run_browse_task(t)
-        elif t['action'] == 'checkin':
-            run_checkin_task(t)
-        elif t['action'] == 'visit':
-            run_visit_task(t)
-        done += 1
+        log("第 %d 个: [%s]" % (done + failed + 1, t["name"][:24]))
+        if t["action"] == "browse":
+            ok = run_browse_task(t)
+        elif t["action"] == "checkin":
+            ok = run_checkin_task(t)
+        elif t["action"] == "visit":
+            ok = run_visit_task(t)
+        else:
+            ok = False
+        if ok:
+            done += 1
+        else:
+            failed += 1
         time.sleep(random.uniform(3, 6))
-    log("=== 完成 %d 个任务 ===" % done)
+    log("=== 成功 %d 个，失败 %d 个 ===" % (done, failed))
 
 
 if __name__ == "__main__":
