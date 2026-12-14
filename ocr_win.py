@@ -183,9 +183,7 @@ def find_button_near(lines, task_line, keywords=("立即领取", "去", "领", "
         for kw in keywords:
             if norm(kw) in t:
                 return ln
-        # 记住最右边的候选
-        if best is None or ln.get("x", 0) > best.get("x", 0):
-            best = ln
+        # 只认明确的按钮文字，不做模糊兜底
     return best
 
 

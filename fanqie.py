@@ -471,39 +471,134 @@ def cmd_water(max_rounds=8):
 
 
 # ================================================================ 看听读
-def cmd_listen(max_rounds=3):
-    log("=== 看听读（边听边读赚金币）===")
+def cmd_listen(max_rounds=6):
+    """看听读：处理聚合模块里的所有可领项。
+
+    模块结构：
+      标题「看听读最高赚XXXX金币」
+      金币袋「点击领XXX」
+      「领取」x N（已攒够的）
+      「看视频多赚XXX金币」（去看视频）
+      「去阅读」「去听书」「看短剧」
+    """
+    log("=== 看听读 ===")
     if not in_fanqie():
         ensure_fanqie()
 
-    for i in range(max_rounds):
-        log("--- 第 %d 轮 ---" % (i + 1))
-        task, btn = find_task_by_ocr("看听读", max_scroll=6,
-                                     btn_keywords=("去听读", "去阅读", "去听书"))
+    if not goto_earn_top():
+        log("    无法回到赚钱页")
+        return
+
+    # 1) 先找模块标题，确认位置
+    lines = _ocr()
+    task = ocr_win.find_task(lines, "看听读")
+    if not task:
+        log("    当前屏没有看听读模块")
+        return
+    base_y = task["y"]
+    log("    看听读模块 y≈%d" % base_y)
+
+    ok = 0
+    for rnd in range(max_rounds):
+        log("--- 第 %d 轮 ---" % (rnd + 1))
+        lines = _ocr()
+        task = ocr_win.find_task(lines, "看听读")
         if not task:
-            log("    没找到看听读任务")
+            log("    模块已不可见，结束")
             break
-        if btn:
-            log("    点「%s」@(%d,%d)" %
-                (ocr_win.norm(btn["text"])[:10], btn["x"], btn["y"]))
-            tap(btn["x"], btn["y"])
-        else:
-            tap(1000, task["y"])
-        time.sleep(5)
+        ty = task["y"]
 
-        if is_ad_page():
-            handle_ad_chain(max_ads=1)
-        else:
-            # 可能进了听书页面，停留一会儿
-            log("    已进入听读页，停留 15 秒")
-            time.sleep(15)
-            pkg, act = foreground()
-            if not is_ad_page() and pkg == PKG:
-                sh("input keyevent KEYCODE_BACK")
+        # a) 点所有「领取」（已攒够的金币袋）
+        claimed = 0
+        for ln in lines:
+            t = ocr_win.norm(ln.get("text"))
+            if t == "领取" and abs(ln["y"] - ty) < 400:
+                log("    点「领取」@(%d,%d)" % (ln["x"], ln["y"]))
+                tap(ln["x"], ln["y"])
+                time.sleep(3)
+                # 弹出「看视频膨胀」→ 选看视频
+                handle_expand_dialog()
+                claimed += 1
+                break   # 每轮只点一个，重新 OCR 后再继续
+
+        if claimed:
+            ok += 1
+            time.sleep(2)
+            continue
+
+        # b) 找「去看视频」/「看视频多赚」
+        vid = None
+        for ln in lines:
+            t = ocr_win.norm(ln.get("text"))
+            if ("看视频" in t and ("多赚" in t or "去看" in t)) or t.startswith("去看视频"):
+                if abs(ln["y"] - ty) < 500:
+                    vid = ln
+                    break
+        if vid:
+            log("    点「%s」@(%d,%d)" % (ocr_win.norm(vid["text"])[:14], vid["x"], vid["y"]))
+            tap(vid["x"], vid["y"])
+            time.sleep(4)
+            if is_ad_page() or is_live_page():
+                handle_ad_chain(max_ads=1)
+                ok += 1
                 time.sleep(2)
-        time.sleep(2)
+                continue
 
-    log("=== 看听读结束 ===")
+        # c) 金币袋「点击领XXX」
+        bag = None
+        for ln in lines:
+            t = ocr_win.norm(ln.get("text"))
+            if t.startswith("点击领"):
+                bag = ln
+                break
+        if bag:
+            log("    点金币袋「%s」" % ocr_win.norm(bag["text"])[:12])
+            tap(bag["x"], bag["y"])
+            time.sleep(3)
+            handle_expand_dialog()
+            ok += 1
+            time.sleep(2)
+            continue
+
+        log("    没有可处理的项目了")
+        break
+
+    log("=== 看听读完成 %d 项 ===" % ok)
+
+
+def handle_expand_dialog():
+    """处理「已获得XXX金币 看视频膨胀为YYY金币」弹窗。
+
+    实测：按钮「看视频领 YYY 金币」在 @(540,1455)。
+    """
+    time.sleep(1)
+    lines = _ocr()
+    has_expand = any("膨胀" in ocr_win.norm(x.get("text")) for x in lines)
+    if not has_expand:
+        return False
+    log("    弹窗提示可膨胀，点「看视频领」")
+    tap(540, 1455)
+    time.sleep(4)
+    if is_ad_page() or is_live_page():
+        handle_ad_chain(max_ads=1)
+        return True
+    # 没进广告，点 X 关掉
+    tap(540, 1668)
+    time.sleep(2)
+    return False
+
+
+def goto_earn_top():
+    """回到赚钱页顶部。"""
+    if not in_fanqie():
+        ensure_fanqie()
+    tap(540, 2269)
+    time.sleep(2)
+    for _ in range(6):
+        swipe(700, 2000, 220)
+        time.sleep(0.35)
+    time.sleep(1)
+    return True
 
 
 # ================================================================ 看视频赚金币
@@ -519,12 +614,12 @@ def cmd_video(max_rounds=5):
         if not task:
             log("    没找到看视频任务")
             break
-        if btn:
-            log("    点「%s」@(%d,%d)" %
-                (ocr_win.norm(btn["text"])[:10], btn["x"], btn["y"]))
-            tap(btn["x"], btn["y"])
-        else:
-            tap(1000, task["y"])
+        if not btn:
+            log("    没有可点的按钮，跳过")
+            break
+        log("    点「%s」@(%d,%d)" %
+            (ocr_win.norm(btn["text"])[:10], btn["x"], btn["y"]))
+        tap(btn["x"], btn["y"])
         time.sleep(4)
 
         if is_ad_page():
