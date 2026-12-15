@@ -291,16 +291,35 @@ def do_browse_task(task):
     log("    等 %d 秒（浏览任务）" % BROWSE_WAIT)
     time.sleep(BROWSE_WAIT)
 
-    # 返回：第三方页面浏览完后，通常页面自己会退，或按一次返回即可。
-    # 不能一直按返回——会退到桌面/其他 App。
-    for _ in range(3):
+    # 返回任务页：
+    #  - 在支付宝内：按返回
+    #  - 跳到第三方 App（快手等）：按返回退出该 App
+    #  - 退到桌面：重新打开支付宝并回任务页
+    for _ in range(6):
         if in_task_page():
             break
         sh("input keyevent KEYCODE_BACK")
         time.sleep(2)
-        # 按完一次立即检查：如果退到非支付宝（桌面/别的App），说明按多了，停手
+        if in_task_page():
+            break
         if not in_alipay():
-            log("    已退出支付宝，停止返回")
+            log("    已退出支付宝，重新打开")
+            sh("monkey -p %s -c android.intent.category.LAUNCHER 1" % PKG)
+            time.sleep(4)
+            # 打开后可能在首页/金豆主页，需要再导航
+            if in_alipay() and not in_task_page() and in_gold_home():
+                reopen_task_page()
+            elif in_alipay() and not in_task_page():
+                # 在支付宝首页，需要点击金豆夺宝入口
+                log("    在支付宝首页，尝试回任务页")
+                lines = _ocr()
+                for ln in lines:
+                    if "金豆夺宝" in norm(ln.get("text")):
+                        tap(ln["x"], ln["y"])
+                        time.sleep(4)
+                        break
+                if not in_task_page() and in_gold_home():
+                    reopen_task_page()
             break
 
     # 如果回到了金豆主页（不是任务列表），点「领支金豆」重新进任务页
