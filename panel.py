@@ -1584,6 +1584,28 @@ class Panel:
         tk.Label(brow, text="浏览/体验/打卡自动做，看视频跳过",
                  bg=UI_CARD, fg=UI_FG2, font=(UI_FONT, 8)).pack(side="left", padx=4)
 
+        # ---- 番茄免费小说任务（喝水赚金币 + 红包10连开）----
+        c_fq = UICard(page, "番茄免费小说任务")
+        c_fq.pack(fill="x", **PK)
+
+        self.fanqie_status = tk.Label(
+            c_fq.body, text="空闲", bg=UI_CARD, fg=UI_FG2,
+            font=(UI_FONT, 9), anchor="w")
+        self.fanqie_status.pack(fill="x", pady=(0, 6))
+
+        frow = tk.Frame(c_fq.body, bg=UI_CARD)
+        frow.pack(fill="x")
+        self.btn_fq_water = UIButton(
+            frow, "喝水赚金币", "primary", width=104,
+            cmd=lambda: self._run_auto("fq_water"), bg=UI_CARD)
+        self.btn_fq_water.pack(side="left")
+        self.btn_fq_redpack = UIButton(
+            frow, "红包10连开", "primary", width=104,
+            cmd=lambda: self._run_auto("fq_redpack"), bg=UI_CARD)
+        self.btn_fq_redpack.pack(side="left", padx=8)
+        tk.Label(frow, text="看视频任务，等待倒计时后自动退出",
+                 bg=UI_CARD, fg=UI_FG2, font=(UI_FONT, 8)).pack(side="left", padx=4)
+
         # ---- 序列预览 ----
         c_seq = UICard(page, "当前序列")
         c_seq.pack(fill="both", expand=True, **PK)
@@ -1622,6 +1644,8 @@ class Panel:
             self.btn_seq.config(state=state)
             self.btn_browser_run.config(state=state)
             self.btn_browser_scan.config(state=state)
+            self.btn_fq_water.config(state=state)
+            self.btn_fq_redpack.config(state=state)
             self.btn_auto_stop.config(state="normal" if running else "disabled")
         except Exception:
             pass
@@ -1712,6 +1736,14 @@ class Panel:
             script = os.path.join(str(PROJECT_DIR), "miui_browser.py")
             args = [_python_exe(), "-X", "utf8", script, "scan"]
             label = "浏览器任务扫描"
+        elif kind == "fq_water":
+            script = os.path.join(str(PROJECT_DIR), "fanqie.py")
+            args = [_python_exe(), "-X", "utf8", script, "water"]
+            label = "番茄：喝水赚金币"
+        elif kind == "fq_redpack":
+            script = os.path.join(str(PROJECT_DIR), "fanqie.py")
+            args = [_python_exe(), "-X", "utf8", script, "redpack"]
+            label = "番茄：红包10连开"
         else:
             name = (self.var_seq_name.get() or "").strip()
             if not name:
@@ -1745,6 +1777,12 @@ class Panel:
                 self.browser_status.config(text=f"运行中：{label}", foreground="darkgreen")
             except Exception:
                 pass
+        # 番茄任务状态
+        if kind in ("fq_water", "fq_redpack"):
+            try:
+                self.fanqie_status.config(text=f"运行中：{label}", foreground="darkgreen")
+            except Exception:
+                pass
         self._sync_auto_state()
         threading.Thread(target=self._read_auto_output,
                          args=(self._auto_proc,), daemon=True).start()
@@ -1770,6 +1808,10 @@ class Panel:
         self._set_auto_status(status_text, status_color)
         try:
             self.browser_status.config(text=status_text, foreground=status_color)
+        except Exception:
+            pass
+        try:
+            self.fanqie_status.config(text=status_text, foreground=status_color)
         except Exception:
             pass
         self._log(f"自动化结束，退出码 {code}")
