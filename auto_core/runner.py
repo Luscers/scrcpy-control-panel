@@ -60,11 +60,17 @@ class Runner:
             # 跳到第三方 App / 落地页 → 等够时间（10~15s）再回来
             if name in ("jump_app", "open_ad", "learn_more"):
                 time.sleep(12)
-                for _ in range(5):
+                for _ in range(6):
                     if device.foreground_pkg() == self.adapter.pkg:
                         break
                     device.back()
                     time.sleep(2)
+                # 第三方 App 拦截返回键（如京东首页）→ HOME + 重开
+                if device.foreground_pkg() != self.adapter.pkg:
+                    device.home()
+                    time.sleep(1)
+                    device.launch(self.adapter.pkg)
+                    time.sleep(4)
                 # 可能还停在广告页，再处理一轮
                 time.sleep(1)
         return handled
