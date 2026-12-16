@@ -63,11 +63,44 @@ def find_button(lines, title, buttons, button_x=DEFAULT_BUTTON_X, tol_y=120):
     return {"line": None, "x": button_x, "y": ty + 20, "inferred": True}
 
 
+def find_packet(lines, title):
+    """找标题下方的可点红包/卡片行（如「看视频赚云贝」下面那排红包）。
+
+    规则：y 在标题下方 100~320px，x < 380，文字是数字或含「领」。
+    返回第一个匹配行。
+    """
+    ty = title.get("y", 0)
+    cand = []
+    for ln in lines:
+        n = ln.get("n", "")
+        if not n:
+            continue
+        y = ln.get("y", 0)
+        if not (ty + 100 <= y <= ty + 320):
+            continue
+        if ln.get("x", 999) > 380:
+            continue
+        if n.isdigit() or "领" in n:
+            cand.append(ln)
+    if not cand:
+        return None
+    # 取最左边、最靠上的那个（第一个红包）
+    cand.sort(key=lambda l: (l["x"], l["y"]))
+    return cand[0]
+
+
 def locate(lines, task, default_buttons, button_x=DEFAULT_BUTTON_X):
     """定位任务：返回 (title_line, button) 或 (None, None)。"""
     title = find_title(lines, task)
     if not title:
         return None, None
+    # 特殊规则：点击标题下方的红包
+    if task.extra.get("packet"):
+        p = find_packet(lines, title)
+        if p:
+            return title, {"line": p, "x": p["x"], "y": p["y"], "inferred": False}
+        # 找不到红包，退回标题位置
+        return title, {"line": None, "x": title["x"], "y": title["y"] + 180, "inferred": True}
     buttons = task.buttons or default_buttons
     btn = find_button(lines, title, buttons, button_x=button_x)
     return title, btn

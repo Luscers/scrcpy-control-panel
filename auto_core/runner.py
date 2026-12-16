@@ -57,14 +57,16 @@ class Runner:
             time.sleep(wait)
             handled = True
 
-            # 「进入落地页」会跳到第三方 App 停留 → 等够时间再回来
-            if name in ("jump_app", "open_ad"):
-                time.sleep(11)
-                for _ in range(4):
+            # 跳到第三方 App / 落地页 → 等够时间（10~15s）再回来
+            if name in ("jump_app", "open_ad", "learn_more"):
+                time.sleep(12)
+                for _ in range(5):
                     if device.foreground_pkg() == self.adapter.pkg:
                         break
                     device.back()
                     time.sleep(2)
+                # 可能还停在广告页，再处理一轮
+                time.sleep(1)
         return handled
 
     # ---------------------------------------------------------- 页面判断
@@ -167,7 +169,6 @@ class Runner:
         # 验证：回顶部看余额 + 按钮状态
         # 验证前先把弹窗处理干净（奖励弹窗会遮挡任务列表）
         self.handle_dialogs(max_rounds=8)
-        self.scroll_to_top()
         lines_after = screen.see(fresh=True)
         after = self.adapter.read_balance(lines_after)
         title2, btn2 = taskmod.locate(
@@ -180,12 +181,23 @@ class Runner:
 
         success = False
         reason = ""
+        # 奖励弹窗也是成功证据（「恭喜您获得XXX云贝」）
+        popup = any("恭喜您获得" in ln.get("n", "") or
+                    ("已获得" in ln.get("n", "") and "云贝" in ln.get("n", ""))
+                    for ln in screen.see(fresh=False))
+
         if before is not None and after is not None and after > before:
             success = True
             reason = "云贝 %d→%d" % (before, after)
-        elif title2 is None:
+        elif popup:
+            success = True
+            reason = "出现奖励弹窗"
+        elif title2 is None and not task.extra.get("strict"):
             success = True
             reason = "任务行已消失"
+        elif title2 is None and task.extra.get("strict"):
+            success = False
+            reason = "任务行消失但余额未增加（strict）"
         elif btn_after and any(k in btn_after for k in
                                 ("已完成", "已领取", "已预约", "已签到", "已分享")):
             success = True
@@ -194,7 +206,6 @@ class Runner:
             success = True
             reason = "按钮「%s」→「%s」" % (btn_before, btn_after)
         elif task.extra.get("multi"):
-            # 多次任务（如听歌10首）：按钮不变，靠余额变化判断；读不到余额就算失败
             success = False
             reason = "按钮未变，余额未读到/未增加"
 
@@ -215,12 +226,14 @@ class Runner:
         self.scroll_to_top()
 
         steps = 0
+        blocked = set()          # 本轮已命中但无法执行的任务名
         while steps < max_steps:
             steps += 1
             lines = screen.see(fresh=True)
             pending = [t for t in self.adapter.tasks
                        if (not self.only or t.name in self.only)
-                       and self.state.is_pending(t)]
+                       and self.state.is_pending(t)
+                       and t.name not in blocked]
 
             executed = False
             for t in pending:
@@ -229,11 +242,12 @@ class Runner:
                 if not title:
                     continue
                 if btn.get("inferred") and t.extra.get("no_infer"):
-                    self.log("跳过[%s]：没识别到按钮文字" % t.name)
+                    self.log("跳过[%s]：没识别到按钮文字，换屏找" % t.name)
+                    blocked.add(t.name)
                     continue
                 self.execute(t, btn, lines)
                 executed = True
-                self.scroll_to_top()
+                blocked.clear()
                 break
 
             if executed:
@@ -241,7 +255,10 @@ class Runner:
 
             # 本屏没有可做的了 → 下滚
             if not self.scroll_down():
-                self.log("已到底，没有更多可做任务")
+                if blocked:
+                    self.log("已到底。无法执行的任务: %s" % ", ".join(sorted(blocked)))
+                else:
+                    self.log("已到底，没有更多可做任务")
                 break
 
         self.log("")

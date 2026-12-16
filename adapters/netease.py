@@ -42,10 +42,14 @@ class NeteaseAdapter(BaseAdapter):
     dialog_steps = (
         ("claim", ("立即领取", "收下", "领取奖励", "开心收下"), 3, 2),
         ("continue", ("继续观看", "看广告额外领", "看广告再领"), 3, 4),
-        ("jump_app", ("进入落地页查看详情", "点击跳转APP"), 2, 4),
+        ("jump_app", ("进入落地页查看详情", "点击跳转APP",
+                      "点击跳转第三方应用", "立即获取权益",
+                      "点击并停留", "点击广告"), 3, 4),
+        ("learn_more", ("了解更多",), 2, 4),
         ("confirm", ("立即跳转", "立即打开", "继续访问"), 2, 3),
-        ("allow", ("始终允许", "允许"), 4, 2),
-        ("close_ad", ("狠心离开", "换一个", "我知道了", "我知道了啦"), 3, 2),
+        ("allow", ("始终允许", "允许", "同意"), 4, 2),
+        ("close_ad", ("狠心离开", "换一个", "跳过广告", "关闭广告",
+                      "我知道了", "我知道了啦", "以后再说"), 4, 2),
         ("ok", ("确定", "好的"), 2, 2),
     )
 
@@ -65,16 +69,16 @@ class NeteaseAdapter(BaseAdapter):
                         action="custom:scratch"),
         taskmod.TaskDef("好运翻卡", match=("好运翻卡",),
                         buttons=("赚云贝", "去完成", "去翻卡", "立即翻卡"),
-                        action="custom:flip"),
+                        action="custom:flip", extra={"strict": True}),
         taskmod.TaskDef("扭蛋抽奖", match=("扭蛋抽奖",),
                         buttons=("赚云贝", "去完成", "去抽奖", "立即抽奖"),
                         action="custom:egg"),
         taskmod.TaskDef("红包雨", match=("红包雨",),
                         buttons=("赚云贝", "去完成", "去抢", "立即领取"),
-                        action="custom:rain"),
-        taskmod.TaskDef("看视频赚云贝", match=("看视频赚云贝", "待解锁"),
+                        action="custom:rain", extra={"strict": True}),
+        taskmod.TaskDef("看视频赚云贝", match=("看视频赚云贝",),
                         buttons=("去完成", "去观看", "看视频", "领取"),
-                        action="custom:videobag", extra={"no_infer": True}),
+                        action="custom:videobag", extra={"packet": True}),
     ]
 
     custom_actions = {}
